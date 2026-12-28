@@ -6,7 +6,7 @@ from codex_autoresume.daemon import Watchdog
 from codex_autoresume.store import Store
 from codex_autoresume.gui_service import RelayService
 from test_daemon import FakeClient
-from test_gui_service import GUIClient
+from test_gui_service import GUIClient, empty_timeline
 
 def waiting_record(tid='b',mode='reset',baseline=1000):
  return {'thread_id':tid,'check':{'turn_id':'paused-turn','turn_status':'interrupted','runtime_status':'idle','goal_status':'paused'},
@@ -105,7 +105,7 @@ class RecoveryRechecks(unittest.IsolatedAsyncioTestCase):
 
 class CacheAndWake(unittest.IsolatedAsyncioTestCase):
  async def asyncSetUp(self):
-  self.tmp=tempfile.TemporaryDirectory();self.c=GUIClient();self.s=RelayService(Path(self.tmp.name)/'s.db',self.c)
+  self.tmp=tempfile.TemporaryDirectory();self.c=GUIClient();self.s=RelayService(Path(self.tmp.name)/'s.db',self.c,timeline_fetch=empty_timeline)
  async def asyncTearDown(self):await self.s.close();self.tmp.cleanup()
  async def test_automatic_ui_refresh_never_requeries_codex_even_after_old_ttl(self):
   await self.s.state();later=time.time()+3600
@@ -146,7 +146,7 @@ class PauseWaitIntegration(unittest.IsolatedAsyncioTestCase):
     self.quota_reads+=1;data=await super().limits();data['rateLimits']['primary']['resetsAt']=deadline;return data
   deadline=time.time()+3600
   with tempfile.TemporaryDirectory() as d:
-   c=Client();s=RelayService(Path(d)/'s.db',c)
+   c=Client();s=RelayService(Path(d)/'s.db',c,timeline_fetch=empty_timeline)
    try:
     s.store.watch('s1','acct-A');s.store.set_strategy('s1',mode='reserve',resume_mode='reset')
     s.store.set_setting('polling',polling_settings({'early_reset_checks':False}))

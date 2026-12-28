@@ -16,6 +16,7 @@ import logging
 from logging.handlers import RotatingFileHandler
 from . import __version__
 from .polling import polling_settings, schedule_plan
+from .reset_timeline import POLL_SECONDS, advance_cursor, fetch_timeline, finish_probe, pending_probe
 
 log = logging.getLogger(__name__)
 from .daemon import Watchdog
@@ -44,7 +45,7 @@ def friendly_error(exc):
 
 
 class RelayService:
-    def __init__(self, db=None, client=None):
+    def __init__(self, db=None, client=None, *, timeline_fetch=fetch_timeline):
         self.db_path = db or os.getenv('CODEX_RELAY_DB', os.getenv(
             'CODEX_AUTORESUME_DB', '~/.local/share/codex-autoresume/state.sqlite3'))
         self.store = Store(self.db_path)
@@ -53,9 +54,14 @@ class RelayService:
         self.lock = asyncio.Lock()
         self.monitoring = False
         self.monitor_task = None
+        self.timeline_task = None
+        self.timeline_fetch = timeline_fetch
+        self.reset_probe_pending = False
+        self.sleeping = False
         self.last_error = None
         self.last_cycle = None
         self.watcher = Watchdog(self.store, self.client, interval=30)
+        self.watcher.can_act = lambda: self.monitoring and not self.sleeping
         self.wake = asyncio.Event()
         self.next_check_at = None
         self.poll_failures = 0
@@ -194,6 +200,15 @@ class RelayService:
         return result_state
 
     async def dispatch(self, action, params):
+        if action == 'system_sleep':
+            self.sleeping = bool(params['sleeping'])
+            self.wake.set()
+            if self.sleeping:
+                await self.stop_timeline()
+            elif self.monitoring and self.timeline_task is None:
+                self.reset_probe_pending = pending_probe(self.store) is not None
+                self.timeline_task = asyncio.create_task(self.timeline_loop())
+            return {}
         if action == 'monitor' and not params.get('enabled'):
             await self.stop_monitor()
             async with self.lock: return await self.state()
@@ -274,31 +289,72 @@ class RelayService:
                     self.last_error = None
                     self.store.event('-', 'monitor_start', '开始监控所选会话')
                     self.monitor_task = asyncio.create_task(self.monitor_loop())
+                    if not self.sleeping:
+                        self.timeline_task = asyncio.create_task(self.timeline_loop())
             else:
                 raise ValueError('不支持的操作')
             self.force_monitor_check=True
             self.wake.set()
             return await self.state()
 
+    async def timeline_loop(self):
+        while self.monitoring and not self.sleeping:
+            try:
+                if self.store.watched():
+                    events = await self.timeline_fetch()
+                    if self.monitoring and not self.sleeping and self.store.watched():
+                        if advance_cursor(self.store, events):
+                            self.reset_probe_pending = True
+                            self.wake.set()
+            except Exception as exc:
+                log.warning('Public reset timeline unavailable: %s', type(exc).__name__)
+            await asyncio.sleep(POLL_SECONDS)
+
+    async def stop_timeline(self):
+        self.reset_probe_pending = False
+        task, self.timeline_task = self.timeline_task, None
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
     async def monitor_loop(self):
         while self.monitoring:
+            self.wake.clear()
+            if self.sleeping:
+                await self.wake.wait()
+                continue
             settings=polling_settings(self.store.setting('polling',{}))
             self.watcher.interval=settings['check_seconds']
-            self.wake.clear();checked_ids=set();checks=[]
+            checked_ids=set();checks=[]
             try:
                 async with self.lock:
                     if not self.monitoring: break
+                    if self.sleeping: continue
                     watched=self.store.watched();now=time.time()
                     old=self.schedule.get('threads',{})
-                    checked_ids={w['thread_id'] for w in watched if self.force_monitor_check or
+                    force_probe = self.reset_probe_pending
+                    self.reset_probe_pending = False
+                    checked_ids={w['thread_id'] for w in watched if self.force_monitor_check or force_probe or
                                  old.get(w['thread_id'],{}).get('next_check_at',0)<=now+.05}
+                    probe = pending_probe(self.store) if checked_ids else None
+                    if probe is not None:
+                        checked_ids = {w['thread_id'] for w in watched}
                     self.force_monitor_check=False
                     self.watcher.check_ids=checked_ids
                     self.watcher.latest_threads={tid:v for tid,v in self.watcher.latest_threads.items() if tid in {w['thread_id'] for w in watched}}
                     if checked_ids:
                         await self.connect()
+                        if not self.monitoring or self.sleeping:
+                            continue
                         cycle_start=time.time()
-                        await self.watcher.once()
+                        if probe is not None:
+                            await self.watcher.once(refresh_limits=True)
+                            if (self.monitoring and not self.sleeping and self.watcher.last_quota_error is None
+                                    and (self.watcher.last_limits_at or 0) >= cycle_start):
+                                finish_probe(self.store, probe)
+                        else:
+                            await self.watcher.once()
                         checks=[self.store.check(tid) for tid in checked_ids]
                         for tid in checked_ids:
                             c=self.store.check(tid)
@@ -330,6 +386,7 @@ class RelayService:
         if self.monitoring: self.store.event('-', 'monitor_stop', '已暂停监控，未停止 Codex 任务')
         self.monitoring = False
         self.wake.set()
+        await self.stop_timeline()
         self.next_check_at = None
         self.schedule = {"mode":"monitor_paused","threads":{}}
         task = self.monitor_task
@@ -374,24 +431,51 @@ def configure_logging():
 async def main():
     configure_logging()
     service = RelayService()
-    try:
+    requests = asyncio.Queue()
+
+    async def respond(request):
+        try:
+            async with asyncio.timeout(90):
+                result = await service.dispatch(request['action'], request.get('params') or {})
+            response = {'id':request.get('id'), 'ok':True, 'result':result}
+        except Exception as exc:
+            response = {'id':request.get('id'), 'ok':False, 'error':friendly_error(exc)}
+        return write_response(response, sys.stdout)
+
+    async def receive():
+        # Power notifications must reach the monitor even during a slow UI RPC.
+        # Other UI requests still execute in arrival order.
         while True:
             line = await asyncio.to_thread(sys.stdin.readline)
             if not line: break
-            request = {}
             try:
                 request = json.loads(line)
-                async with asyncio.timeout(90):
-                    result = await service.dispatch(request['action'], request.get('params') or {})
-                response = {'id':request.get('id'), 'ok':True, 'result':result}
-            except Exception as exc:
-                response = {'id':request.get('id'), 'ok':False, 'error':friendly_error(exc)}
-            if not write_response(response,sys.stdout):
+                if not isinstance(request, dict):
+                    raise ValueError('Invalid request')
+            except ValueError as exc:
+                if not write_response({'id':None, 'ok':False, 'error':friendly_error(exc)}, sys.stdout):
+                    break
+                continue
+            if request.get('action') == 'system_sleep':
+                if not await respond(request):
+                    break
+            else:
+                await requests.put(request)
+        await service.dispatch('system_sleep', {'sleeping': True})
+        await requests.put(None)
+
+    reader = asyncio.create_task(receive())
+    try:
+        while (request := await requests.get()) is not None:
+            if not await respond(request):
                 log.info('UI pipe closed; stopping backend normally')
                 # Avoid a second BrokenPipeError during interpreter shutdown.
                 sys.stdout=open(os.devnull,'w')
                 break
     finally:
+        reader.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await reader
         await service.close()
         log.info("Relay backend stopped")
 

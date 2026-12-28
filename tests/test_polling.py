@@ -2,7 +2,7 @@ import io,tempfile,time,unittest
 from pathlib import Path
 from codex_autoresume.polling import polling_settings,next_delay
 from codex_autoresume.gui_service import RelayService,write_response
-from test_gui_service import GUIClient
+from test_gui_service import GUIClient, empty_timeline
 class PollingTest(unittest.TestCase):
  def test_defaults_and_ranges(self):
   self.assertEqual(polling_settings()['check_seconds'],30)
@@ -23,7 +23,7 @@ class PollingTest(unittest.TestCase):
   stream=io.StringIO();self.assertTrue(write_response({'ok':True},stream));self.assertIn('true',stream.getvalue())
 class ServicePollingTest(unittest.IsolatedAsyncioTestCase):
  async def asyncSetUp(self):
-  self.tmp=tempfile.TemporaryDirectory();self.c=GUIClient();self.s=RelayService(Path(self.tmp.name)/'s.db',self.c)
+  self.tmp=tempfile.TemporaryDirectory();self.c=GUIClient();self.s=RelayService(Path(self.tmp.name)/'s.db',self.c,timeline_fetch=empty_timeline)
  async def asyncTearDown(self):
   await self.s.close();self.tmp.cleanup()
  async def test_automatic_ui_uses_cache_manual_refresh_reads(self):

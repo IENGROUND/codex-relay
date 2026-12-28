@@ -32,6 +32,7 @@ class Watchdog:
         self.last_limits_at = None
         self.check_ids = None
         self.recheck_waiting = False
+        self.can_act = lambda: True
         self.latest_threads = {}
         self._turn_errors: dict[str, dict] = {}
         self._recent_auto_ids: set[str] = set()
@@ -56,7 +57,8 @@ class Watchdog:
             requests=[{}] if thread.get('requests') else [],turns=[{k:latest[k] for k in
                 ('id','status','error','startedAt','turnStartedAtMs') if k in latest}]))
 
-    async def scan(self):
+    async def scan(self, read_limits=None):
+        read_limits = read_limits or self.client.limits
         try:
             candidates = await self.client.list_threads(
                 pages=max(1, (self.max_threads + 49)//50), limit=50) if self.store.setting('watch_all',False) else []
@@ -68,8 +70,12 @@ class Watchdog:
         if not ids:
             log.info("No watched threads. Try: codex-autoresume watch add THREAD_ID / watch all on")
         for thread_id in sorted(ids):
+            if not self.can_act():
+                return
             try:
                 thread = await self.client.read_thread(thread_id)
+                if not self.can_act():
+                    return
                 policy = self.store.policy(thread_id)
                 failure = quota_failure(thread)
                 stale = stale_goal_failure(thread, self.store.thread_jobs(thread_id))
@@ -97,7 +103,7 @@ class Watchdog:
                         # Bind auto-discovered failures to the observed account,
                         # avoiding accidental resume after user account switches.
                         try:
-                            owner = (await self.client.limits()).get("accountId")
+                            owner = (await read_limits()).get("accountId")
                         except Exception:
                             owner = None
                     if goal_adoption:
@@ -113,7 +119,7 @@ class Watchdog:
                     # Capture once, even if this turn is encountered on later scans.
                     try:
                         job_record = next(j for j in self.store.thread_jobs(thread_id) if j['failed_turn_id']==turn_id)
-                        baseline = None if 'reset_baseline' in json.loads(job_record.get('context') or '{}') else reset_snapshot(await self.client.limits(), self.limit_id)
+                        baseline = None if 'reset_baseline' in json.loads(job_record.get('context') or '{}') else reset_snapshot(await read_limits(), self.limit_id)
                         if baseline:
                             self.store.merge_context_once(thread_id, turn_id, 'reset_baseline', baseline)
                     except Exception:
@@ -188,7 +194,13 @@ class Watchdog:
                     elif status in {"failed", "interrupted", "cancelled", "canceled"} or err:
                         self.store.update(job["thread_id"], job["failed_turn_id"], "needs_attention", detail=f"Follow-up ended: {status or 'error'}")
 
-    async def process_queue(self, recheck_waiting=False):
+    async def observe_limits(self):
+        limits = await self.client.limits()
+        self.last_limits = limits
+        self.last_limits_at = time.time()
+        return limits
+
+    async def process_queue(self, recheck_waiting=False, read_limits=None):
         jobs = self.store.jobs(["waiting"])
         if not jobs:
             return
@@ -198,9 +210,7 @@ class Watchdog:
         if not due:
             return
         try:
-            limits = await self.client.limits()
-            self.last_limits = limits
-            self.last_limits_at = time.time()
+            limits = await (read_limits or self.observe_limits)()
         except Exception as exc:
             self.last_quota_error = str(exc)
             log.warning("Quota read failed (fail closed): %s", exc)
@@ -209,6 +219,8 @@ class Watchdog:
             return
         allowed, retry, why = quota_gate(limits, self.limit_id, now)
         for job in due:
+            if not self.can_act():
+                return
             tid, failed = job["thread_id"], job["failed_turn_id"]
             # Removing a watched thread / disabling all-thread mode must
             # also deactivate already queued recoveries.
@@ -273,6 +285,8 @@ class Watchdog:
                     log.info("DRY RUN would resume %s", tid)
                     self.store.update(tid, failed, "waiting", retry_at=now, detail="Dry run: no message sent")
                     continue
+                if not self.can_act():
+                    return
                 if not self.store.reserve(tid, failed, allow_early=recheck_waiting):
                     continue
                 # Durable reservation happens *before* network I/O. If a
@@ -306,16 +320,17 @@ class Watchdog:
                 self.store.event(tid, 'attention', '恢复请求结果待确认，已停止自动重发。')
                 log.exception("Resume requires human review for thread %s", tid)
 
-    async def enforce_budgets(self):
+    async def enforce_budgets(self, read_limits=None):
         selected = [w for w in self.store.watched() if self.store.policy(w['thread_id'])['mode'] == 'reserve'
                     and (self.check_ids is None or w['thread_id'] in self.check_ids)
                     and (self.check_ids is None or not self.store.check(w['thread_id']) or
                          self.store.check(w['thread_id']).get('turn_status')=='inProgress')]
-        if not selected: return
-        limits = await self.client.limits()
-        self.last_limits = limits
-        self.last_limits_at = time.time()
+        if not selected: return False
+        limits = await (read_limits or self.observe_limits)()
+        attempted_pause = False
         for watch in selected:
+            if not self.can_act():
+                break
             tid = watch['thread_id']
             policy = self.store.policy(tid)
             if not watch['account_id'] or watch['account_id'] != limits.get('accountId'):
@@ -338,7 +353,10 @@ class Watchdog:
                     continue
                 if not hasattr(self.client, 'interrupt_turn'):
                     raise RuntimeError('Budget stop requires a live Desktop connection')
+                if not self.can_act():
+                    break
                 if not self.store.pause_reserve(tid, turn_id, watch['account_id']): continue
+                attempted_pause = True
                 original_goal=thread.get('goal')
                 if original_goal:
                     self.store.merge_context_once(tid,turn_id,'goal_episode',goal_episode(thread))
@@ -369,13 +387,41 @@ class Watchdog:
                     if job['thread_id'] == tid:
                         self.store.update(tid, job['failed_turn_id'], 'needs_attention', detail=f'Pause uncertain: {exc}')
                 log.warning('Budget pause requires attention for %s: %s', tid, exc)
+        return attempted_pause
 
-    async def once(self):
+    async def once(self, *, refresh_limits=False):
         self.last_quota_error = None
+        snapshot = None
+        quota_error = None
+
+        async def shared_limits():
+            nonlocal snapshot, quota_error
+            if snapshot is None and quota_error is None:
+                try:
+                    snapshot = await self.observe_limits()
+                except Exception as exc:
+                    quota_error = exc
+                    self.last_quota_error = str(exc)
+            if quota_error is not None:
+                raise quota_error
+            return snapshot
+
+        read_limits = shared_limits if refresh_limits else None
         await self.drain()
-        await self.scan()
-        await self.enforce_budgets()
-        await self.process_queue(recheck_waiting=self.recheck_waiting)
+        await self.scan(read_limits)
+        if not self.can_act():
+            return
+        attempted_pause = await self.enforce_budgets(read_limits)
+        if not self.can_act():
+            return
+        await self.process_queue(recheck_waiting=self.recheck_waiting,
+                                 read_limits=None if attempted_pause else read_limits)
+        if refresh_limits and snapshot is None and quota_error is None and self.can_act():
+            # Even sessions without queued recoveries or active budgets need a fresh reading.
+            try:
+                await shared_limits()
+            except Exception:
+                log.warning("Quota read failed (fail closed): %s", quota_error)
         await self.drain()
 
     async def run(self):
