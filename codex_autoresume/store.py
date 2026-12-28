@@ -76,7 +76,16 @@ class Store:
             (thread_id, account_id, label, time.time(), cwd or None))
 
     def allow_orca(self, tid, sid):
-        self.db.execute("UPDATE watched SET orca_session=? WHERE thread_id=?", (sid, tid))
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            self.db.execute("UPDATE watched SET orca_session=? WHERE thread_id=?", (sid, tid))
+            if sid:
+                self.db.execute("""
+                    UPDATE jobs SET context=json_set(context, '$.orca_session', ?)
+                    WHERE thread_id=? AND status='waiting' AND attempts=0
+                      AND account_id=(SELECT account_id FROM watched WHERE thread_id=?)
+                      AND json_extract(context, '$.orca_session') <> ?
+                    """, (sid, tid, tid, sid))
 
     def remember_watch_path(self, thread_id, cwd):
         if cwd:

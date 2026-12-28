@@ -7,6 +7,7 @@ app-server can read; that interoperability requires testing on the user's Mac.
 from __future__ import annotations
 import asyncio
 import logging
+import sqlite3
 import time
 import json
 from .protocol import AppServer, ProtocolError
@@ -307,10 +308,16 @@ class Watchdog:
                     log.info("DRY RUN would resume %s", tid)
                     self.store.update(tid, failed, "waiting", retry_at=now, detail="Dry run: no message sent")
                     continue
-                if sid and not await orca.ready(self.client, sid, tid, failed):
-                    self.store.update(tid, failed, 'waiting', retry_at=now+self.interval,
-                                      detail='Waiting for idle Orca chat')
-                    continue
+                if sid:
+                    try:
+                        orca_ready = await orca.ready(self.client, sid, tid, failed)
+                    except (OSError, ProtocolError, sqlite3.Error, ValueError, KeyError) as exc:
+                        log.warning("Orca readiness check deferred: %s", type(exc).__name__)
+                        orca_ready = False
+                    if not orca_ready:
+                        self.store.update(tid, failed, 'waiting', retry_at=time.time()+self.interval,
+                                          detail='Waiting for idle Orca chat')
+                        continue
                 if not self.can_act():
                     return
                 if not self.store.reserve(tid, failed, allow_early=recheck_waiting):
