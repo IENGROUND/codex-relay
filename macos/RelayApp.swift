@@ -21,6 +21,15 @@ final class SessionRow: NSTableRowView {
     }
 }
 
+private struct PolicyDraft {
+    let goalOnly: NSControl.StateValue
+    let strategy: Int
+    let window: Int
+    let recovery: Int
+    let pause: String
+    let resume: String
+}
+
 func label(_ text: String, _ size: CGFloat = 13, _ weight: NSFont.Weight = .regular, _ color: NSColor = ink) -> NSTextField {
     let v = NSTextField(labelWithString: text)
     v.font = .systemFont(ofSize: size, weight: weight)
@@ -191,6 +200,7 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
     var allThreads: [[String:Any]] = [], visibleThreads: [[String:Any]] = []
     var currentID: String?, state: [String:Any] = [:]
     var monitoring = false, connected = false, busy = false, dirty = false
+    private var policyDrafts: [String:PolicyDraft] = [:]
     var applyingCachedState = false
     var currentGoalStatus = "unknown", currentGoalControl: Bool?, currentGoalPauseControl: Bool?
     var timer: Timer?
@@ -707,7 +717,8 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
         displayThread(thread)
     }
     func clearInspector() {
-        currentID = nil; dirty = false; currentGoalStatus = "unknown"; currentGoalControl = nil; currentGoalPauseControl = nil; currentObservation = [:]; evidenceButton.isEnabled = false
+        switchInspector(to:nil)
+        currentGoalStatus = "unknown"; currentGoalControl = nil; currentGoalPauseControl = nil; currentObservation = [:]; evidenceButton.isEnabled = false
         inspectorTitle.stringValue = L("选择一个会话")
         inspectorMeta.stringValue = L("点击左侧会话名称或勾选框，设置会自动显示。")
         detailStatus.stringValue = ""; goalStatus.stringValue = ""; relayStatus.stringValue = ""; observationReason.stringValue = ""; goalCapability.stringValue = ""; openCodexButton.isEnabled = false
@@ -753,7 +764,7 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
     func displayThread(_ t:[String:Any]) {
         let id = t["id"] as? String
         let changed = currentID != id
-        if changed { dirty = false; currentID = id }
+        switchInspector(to:id)
         populate(t)
         if changed, let id = id, connected && !applyingCachedState {
             detailStatus.stringValue = L("正在读取会话状态…")
@@ -762,6 +773,32 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
                 if ok { self.populateObservation(result) }
                 else { self.detailStatus.stringValue = L(error) }
             }
+        }
+    }
+    private func switchInspector(to id:String?) {
+        guard currentID != id else { return }
+        if dirty, let previousID = currentID {
+            policyDrafts[previousID] = PolicyDraft(goalOnly:goalOnly.state,
+                strategy:strategyChoice.indexOfSelectedItem, window:windowChoice.indexOfSelectedItem,
+                recovery:recoveryChoice.indexOfSelectedItem,
+                pause:pauseField.currentEditor()?.string ?? pauseField.stringValue,
+                resume:resumeField.currentEditor()?.string ?? resumeField.stringValue)
+            if pauseField.currentEditor() != nil || resumeField.currentEditor() != nil {
+                window.makeFirstResponder(nil)
+            }
+        }
+        currentID = id
+        dirty = false
+        if let id = id, let draft = policyDrafts[id] {
+            goalOnly.state = draft.goalOnly
+            strategyChoice.selectItem(at:draft.strategy)
+            windowChoice.selectItem(at:draft.window)
+            recoveryChoice.selectItem(at:draft.recovery)
+            pauseField.stringValue = draft.pause
+            resumeField.stringValue = draft.resume
+            dirty = true
+            notice.stringValue = L("有未保存的设置")
+            notice.textColor = accent
         }
     }
     func populate(_ t:[String:Any]) {
@@ -779,7 +816,10 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
             resumeField.stringValue = String(format:"%g",p["resume_remaining"] as? Double ?? 50)
             windowChoice.selectItem(at:(p["window"] as? String == "secondary") ? 1 : 0)
         }
-        if !dirty { notice.stringValue = selected ? L("已选择此会话；修改后点击保存。") : L("先勾选会话，再设置策略。") }
+        if !dirty {
+            notice.stringValue = selected ? L("已选择此会话；修改后点击保存。") : L("先勾选会话，再设置策略。")
+            notice.textColor = muted
+        }
         enableInspector(selected)
     }
     func populateObservation(_ t:[String:Any]) {
@@ -916,13 +956,21 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
     @objc func toggleMonitor() { mutate("monitor",["enabled":!monitoring]) }
     func mutate(_ action:String,_ params:[String:Any]) {
         guard !busy else { return }; busy = true; monitorButton.isEnabled = false; saveButton.isEnabled = false
+        enableInspector(watchButton.state == .on)
         notice.stringValue = action == "monitor" ? L("正在切换监控状态…") : L("正在保存…"); notice.textColor = muted
         backend.request(action,params) { [weak self] ok,result,error in
             guard let self = self else { return }; self.busy = false
             if ok {
-                if action == "watch" || action == "policy" { self.dirty = false }
+                let updatesPolicy = action == "watch" || action == "policy"
+                let id = params["thread_id"] as? String
+                if updatesPolicy, let id = id {
+                    self.policyDrafts.removeValue(forKey:id)
+                    if self.currentID == id { self.dirty = false }
+                }
                 self.apply(result)
-                if action == "watch" || action == "policy" { self.notice.stringValue = L("设置已保存"); self.notice.textColor = muted }
+                if updatesPolicy, id == self.currentID {
+                    self.notice.stringValue = L("设置已保存"); self.notice.textColor = muted
+                }
             }
             else { self.displayError(error); self.refresh() }
         }
@@ -1061,8 +1109,21 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
         watchedOnly.performClick(nil)
         apply(projectFixture)
         checks["project_survives_refresh"] = selectedProject == "/work/client" && visibleThreads.count == 2
+        strategyChoice.selectItem(at:1)
+        windowChoice.selectItem(at:1)
+        recoveryChoice.selectItem(at:1)
+        goalOnly.state = .on
+        pauseField.stringValue = "31"
+        resumeField.stringValue = "63"
+        policyChanged()
         folders.first { $0.identifier?.rawValue == "" }?.performClick(nil)
         checks["missing_path_remains_accessible"] = visibleThreads.count == 1 && currentID == "d"
+        checks["draft_does_not_leak_to_other_project"] = !dirty && pauseField.stringValue == "20"
+        folders.first { $0.identifier?.rawValue == "/work/client" }?.performClick(nil)
+        checks["project_switch_restores_policy_draft"] = currentID == "a" && dirty && saveButton.isEnabled
+            && pauseField.stringValue == "31" && resumeField.stringValue == "63" && goalOnly.state == .on
+            && strategyChoice.indexOfSelectedItem == 1 && windowChoice.indexOfSelectedItem == 1
+            && recoveryChoice.indexOfSelectedItem == 1
         allButton.performClick(nil)
         checks["return_to_all_sessions"] = visibleThreads.count == 4 && selectedProject == nil
         let result:[String:Any] = ["checks":checks,"passed":checks.values.allSatisfy{$0}]
