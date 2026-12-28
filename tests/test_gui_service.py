@@ -1,5 +1,8 @@
 import asyncio
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from codex_autoresume.desktop import DesktopClient
 import tempfile
 import unittest
 from codex_autoresume.gui_service import RelayService
@@ -29,6 +32,40 @@ class GUIServiceTest(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await self.service.close()
         self.temp.cleanup()
+    async def test_refused_desktop_keeps_cli_reads_and_never_acts(self):
+        client = DesktopClient(allow_observation=True)
+        client.api = self.client
+        self.client.proc = SimpleNamespace(returncode=None)
+        self.client.thread['turns'][-1]['status'] = 'failed'
+        client.bridge.start = AsyncMock(side_effect=ConnectionRefusedError())
+        self.service.client = self.service.watcher.client = client
+        self.service.store.watch('s1', 'acct-A')
+        state = await self.service.dispatch('state', {})
+        self.assertTrue(state['connected'] and state['observation_only'])
+        self.assertEqual(state['quotas']['accountId'], 'acct-A')
+        self.assertEqual(state['threads'][0]['observation']['source'], 'app_server')
+        self.assertFalse(client.goal_control)
+        self.service.monitoring = True
+        await self.service.watcher.once(refresh_limits=True)
+        self.assertEqual(self.service.watcher.last_limits['accountId'], 'acct-A')
+        self.assertEqual(self.service.store.check('s1')['source'], 'app_server')
+        self.assertFalse(self.service.store.jobs())
+        self.assertFalse(self.client.calls)
+        self.assertTrue((await self.service.dispatch('state', {'force':True}))['observation_only'])
+        client.bridge.start.assert_awaited_once()
+        await self.service.stop_monitor()
+        await self.service.dispatch('state', {'force':True})
+        self.assertEqual(client.bridge.start.await_count, 2)
+
+    async def test_desktop_permission_failure_does_not_fall_back(self):
+        client = DesktopClient(allow_observation=True)
+        client.api = self.client
+        client.bridge.start = AsyncMock(side_effect=PermissionError())
+        with self.assertRaises(PermissionError):
+            await client.start()
+        self.assertFalse(client.observation_only)
+        self.assertFalse(self.client.connected)
+
     async def test_startup_is_read_only_and_paused(self):
         state = await self.service.dispatch('state',{})
         self.assertTrue(state['connected'])

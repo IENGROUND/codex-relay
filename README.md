@@ -41,7 +41,7 @@ Build on the Mac where you will run the app. The bundle uses your installed Pyth
 3. For Goal control, explicitly enable **Goal Controls** and grant Accessibility permission when macOS requests it.
 4. Click **Start Monitoring**. Selecting a session does not start monitoring.
 
-English is the default display language. Choose **Language / 语言 → 简体中文** for Chinese; quit and reopen to apply. Save edits before quitting. Closing the dashboard keeps monitoring in the menu bar; quitting stops monitoring, while Codex tasks continue independently.
+Relay defaults to Korean on Korean systems and English otherwise. Choose **언어 / Language → 한국어** or **English**; quit and reopen to apply. Save edits before quitting. Closing the dashboard keeps monitoring in the menu bar; quitting stops monitoring, while Codex tasks continue independently.
 
 ## Polling and diagnostics
 
@@ -63,7 +63,7 @@ Recovery requires Relay and Codex to remain running and the Mac awake. Goal reco
 python3 -m unittest discover -s tests -v
 python3 scripts/build_macos.py
 'dist/Codex Relay 0.7.0.app/Contents/MacOS/CodexRelay' --language en --ui-test /tmp/relay-ui-en.json
-'dist/Codex Relay 0.7.0.app/Contents/MacOS/CodexRelay' --language zh --ui-test /tmp/relay-ui-zh.json
+'dist/Codex Relay 0.7.0.app/Contents/MacOS/CodexRelay' --language ko --ui-test /tmp/relay-ui-ko.json
 ```
 
 The native AppKit UI communicates with the Python policy engine over stdin/stdout, with no HTTP listener. Accessibility control is opt-in. User content and raw evidence are preserved in their original language; interface translation does not alter actions or state.

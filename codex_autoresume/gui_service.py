@@ -50,7 +50,7 @@ class RelayService:
             'CODEX_AUTORESUME_DB', '~/.local/share/codex-autoresume/state.sqlite3'))
         self.store = Store(self.db_path)
         self.lease = MonitorLease(self.db_path)
-        self.client = client or DesktopClient(os.getenv('CODEX_BINARY', 'codex'))
+        self.client = client or DesktopClient(os.getenv('CODEX_BINARY', 'codex'), allow_observation=True)
         self.lock = asyncio.Lock()
         self.monitoring = False
         self.monitor_task = None
@@ -74,11 +74,16 @@ class RelayService:
         self._quota_observed_at = None
         self.watcher.recheck_waiting = True
 
+    @property
+    def observation_only(self):
+        return getattr(self.client, 'observation_only', False)
+
     async def connect(self):
         api_ready = not hasattr(self.client, 'proc') or bool(self.client.proc and self.client.proc.returncode is None)
         if not (getattr(self.client,'connected',False) and api_ready):
             await self.client.close()
             await self.client.start()
+            self._last_goal_enabled = None
         configure=getattr(self.client,'configure_goal_control',None)
         enabled = bool(self.store.setting('goal_accessibility_enabled',False))
         if configure and (enabled != self._last_goal_enabled or time.time()-self._last_capability_probe >= 60):
@@ -118,7 +123,8 @@ class RelayService:
             row['observation']=self.add_schedule(row.get('observation',{}),tid)
         jobs=[j for tid in watched for j in self.store.thread_jobs(tid)]
         names={r['id']:r['name'] for r in value.get('threads',[])}
-        value.update(connected=getattr(self.client,'connected',value.get('connected',False)),monitoring=self.monitoring,
+        value.update(connected=value['connected'] and getattr(self.client,'connected',True),
+            observation_only=self.observation_only,monitoring=self.monitoring,
             last_cycle=self.last_cycle,next_check_at=self.next_check_at,
             error=self.last_error if self.monitoring else value.get('error'),cached=True,
             quotas=limits,quota_checked_at=max(self._quota_observed_at or 0,self.watcher.last_limits_at or 0) or None,
@@ -187,7 +193,7 @@ class RelayService:
         names={r['id']:r['name'] for r in result}
         events=[{**e,'message':event_message(e) + (' · '+names.get(e['thread_id'],e['thread_id'][:8]) if e['thread_id']!='-' else ''),
                  'name':names.get(e['thread_id'],'')} for e in self.store.events(30)]
-        result_state = {'connected': connected, 'monitoring':self.monitoring, 'external_monitor':self.lease.busy(), 'error':error,
+        result_state = {'connected': connected, 'observation_only': self.observation_only, 'monitoring':self.monitoring, 'external_monitor':self.lease.busy(), 'error':error,
             'quotas':quotas, 'threads':result,
             'goal_control':getattr(self.client,'goal_capability',{'supported':False,'enabled':False,'trusted':False,'reason':'当前运行环境未连接辅助功能控制器。'}), 'watched_count':len(watched),
             'waiting_count':sum(j['status']=='waiting' and j['thread_id'] in watched for j in jobs),
@@ -215,6 +221,10 @@ class RelayService:
         async with self.lock:
             if action == 'state':
                 force=bool(params.get('force',True))
+                if force and self.observation_only and not self.monitoring:
+                    # Never promote a running observation session to automatic control.
+                    await self.client.close()
+                    self.client.observation_only = False
                 if force and self.monitoring:
                     self.force_monitor_check=True
                     self.wake.set()
@@ -283,7 +293,8 @@ class RelayService:
                 # Lease is shared with CLI: never report paused while silently starting a second controller.
                 if not self.monitoring:
                     self.lease.acquire()
-                    self.store.abandoned()
+                    if not self.observation_only:
+                        self.store.abandoned()
                     self.store.set_setting('watch_all', False)
                     self.monitoring = True
                     self.last_error = None

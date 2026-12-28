@@ -263,5 +263,14 @@
   "文档": "Documentation",
   "额度": "Usage",
   "按当前额度策略暂停 Goal": "Pause Goal using this policy",
-  "旧 Goal 中断已处理，已取消重复恢复": "Previous Goal interruption handled. Duplicate recovery cancelled."
+  "旧 Goal 中断已处理，已取消重复恢复": "Previous Goal interruption handled. Duplicate recovery cancelled.",
+  "Codex · Read only": "Codex · Read only",
+  "Desktop controls offline": "Desktop controls offline",
+  "Desktop controls unavailable": "Session history and quota only. Automatic resume and pause are unavailable.",
+  "Observation mode notice": "Connected via Codex CLI. Automatic resume and pause require Desktop. Pause monitoring and refresh to retry.",
+  "Observation settings locked": "Policy settings are read-only on this connection.",
+  "Additional quota": "Additional quota",
+  "No additional window reported": "No additional window reported",
+  "Quota and session history": "Quota and session history",
+  "Select sessions to observe": "Select sessions to observe"
 }

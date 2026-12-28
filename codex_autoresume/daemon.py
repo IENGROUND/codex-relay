@@ -53,6 +53,7 @@ class Watchdog:
         import copy
         latest=(thread.get('turns') or [{}])[-1]
         self.latest_threads[thread['id']]=copy.deepcopy(dict(id=thread['id'],name=thread.get('name'),
+            observation_only=thread.get('observation_only',False),
             model=thread.get('model'),status=thread.get('status'),goal=thread.get('goal'),
             requests=[{}] if thread.get('requests') else [],turns=[{k:latest[k] for k in
                 ('id','status','error','startedAt','turnStartedAtMs') if k in latest}]))
@@ -76,6 +77,12 @@ class Watchdog:
                 thread = await self.client.read_thread(thread_id)
                 if not self.can_act():
                     return
+                if getattr(self.client, 'observation_only', False):
+                    latest = (thread.get('turns') or [{}])[-1]
+                    self.store.record_check(thread_id, source='app_server', runtime_status=state_name(thread.get('status')),
+                        turn_id=latest.get('id'), turn_status=state_name(latest.get('status')), reason='observation_only')
+                    self.remember(thread)
+                    continue
                 policy = self.store.policy(thread_id)
                 failure = quota_failure(thread)
                 stale = stale_goal_failure(thread, self.store.thread_jobs(thread_id))
@@ -391,6 +398,15 @@ class Watchdog:
 
     async def once(self, *, refresh_limits=False):
         self.last_quota_error = None
+        if getattr(self.client, 'observation_only', False):
+            # Persisted history is not the live owner. Never enqueue, reconcile or execute jobs here.
+            try:
+                await self.observe_limits()
+            except Exception as exc:
+                self.last_quota_error = str(exc)
+            if self.can_act():
+                await self.scan()
+            return
         snapshot = None
         quota_error = None
 

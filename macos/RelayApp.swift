@@ -32,8 +32,8 @@ func statusText(_ value: String) -> String {
 
 func scheduleModeText(_ mode:String) -> String {
     let english:[String:String] = ["running":"Running checks","reset_wait":"Waiting for reset","remaining_wait":"Waiting for threshold","quota_wait":"Waiting for quota","manual_pause":"Manual pause: status only","idle":"Idle observation","connection_wait":"Connection backoff","monitor_paused":"Monitoring paused"]
-    let chinese:[String:String] = ["running":"运行检查","reset_wait":"等待刷新时间","remaining_wait":"等待恢复阈值","quota_wait":"等待额度恢复","manual_pause":"人工暂停：仅检查状态","idle":"低频状态观察","connection_wait":"连接退避","monitor_paused":"监控已暂停"]
-    return (RelayLanguage.current == "en" ? english : chinese)[mode] ?? mode
+    let korean:[String:String] = ["running":"실행 상태 확인","reset_wait":"초기화 대기","remaining_wait":"잔여량 기준 대기","quota_wait":"한도 회복 대기","manual_pause":"직접 일시정지 · 상태만 확인","idle":"대기 상태 확인","connection_wait":"재연결 대기","monitor_paused":"감시 일시정지"]
+    return (RelayLanguage.current == "en" ? english : korean)[mode] ?? mode
 }
 
 final class QuotaBar: NSView {
@@ -154,6 +154,7 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
     var root: NSView!
     var statusItem: NSStatusItem!
     var menu: NSMenu!
+    var sessionTip: NSTextField!
     var menuStatus: NSMenuItem!, menuQuota: NSMenuItem!, menuToggle: NSMenuItem!
     var connection: NSTextField!, subtitle: NSTextField!, footer: NSTextField!
     var monitorButton: NSButton!, refreshButton: NSButton!, goalControlButton: NSButton!
@@ -256,14 +257,14 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
     func buildMenu() {
         let main = NSMenu(), app = NSMenu(), item = NSMenuItem()
         app.addItem(withTitle:L("关于 Codex Relay"), action:#selector(about), keyEquivalent:"").target = self
-        app.addItem(withTitle:RelayLanguage.current == "en" ? "Monitoring Settings…" : "监控频率设置…",action:#selector(configurePolling),keyEquivalent:",").target = self
+        app.addItem(withTitle:RelayLanguage.current == "en" ? "Monitoring Settings…" : "감시 설정…",action:#selector(configurePolling),keyEquivalent:",").target = self
         app.addItem(NSMenuItem.separator())
         app.addItem(withTitle:L("退出 Codex Relay"), action:#selector(quit), keyEquivalent:"q").target = self
         item.submenu = app; main.addItem(item)
-        let languageItem = NSMenuItem(title:"Language / 语言", action:nil, keyEquivalent:"")
-        let languages = NSMenu(title:"Language / 语言")
+        let languageItem = NSMenuItem(title:"언어 / Language", action:nil, keyEquivalent:"")
+        let languages = NSMenu(title:"언어 / Language")
         languages.addItem(withTitle:"English",action:#selector(useEnglish),keyEquivalent:"").target = self
-        languages.addItem(withTitle:"简体中文",action:#selector(useChinese),keyEquivalent:"").target = self
+        languages.addItem(withTitle:"한국어",action:#selector(useKorean),keyEquivalent:"").target = self
         languageItem.submenu = languages; main.addItem(languageItem)
         let editItem = NSMenuItem(); editItem.title = L("编辑"); let edit = NSMenu(title:L("编辑"))
         edit.addItem(withTitle:L("复制"), action:#selector(NSText.copy(_:)), keyEquivalent:"c")
@@ -280,19 +281,19 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
         menu.addItem(withTitle:L("打开控制台"), action:#selector(showWindow), keyEquivalent:"").target = self
         menuToggle = NSMenuItem(title:L("开始监控所选会话"), action:#selector(toggleMonitor), keyEquivalent:""); menuToggle.target = self; menu.addItem(menuToggle)
         menu.addItem(withTitle:L("刷新额度与会话"), action:#selector(refresh), keyEquivalent:"").target = self
-        menu.addItem(withTitle:RelayLanguage.current == "en" ? "Monitoring Settings…" : "监控频率设置…",action:#selector(configurePolling),keyEquivalent:"").target = self
+        menu.addItem(withTitle:RelayLanguage.current == "en" ? "Monitoring Settings…" : "감시 설정…",action:#selector(configurePolling),keyEquivalent:"").target = self
         menu.addItem(NSMenuItem.separator())
         menu.addItem(withTitle:L("退出 Codex Relay"), action:#selector(quit), keyEquivalent:"").target = self
         statusItem.menu = menu
     }
     @objc func useEnglish() { chooseLanguage("en") }
-    @objc func useChinese() { chooseLanguage("zh") }
+    @objc func useKorean() { chooseLanguage("ko") }
     func chooseLanguage(_ language:String) {
         UserDefaults.standard.set(language,forKey:"RelayLanguage")
         let alert = NSAlert()
-        alert.messageText = language == "en" ? "English selected" : "已选择简体中文"
-        alert.informativeText = language == "en" ? "Quit and reopen Relay to apply. Monitoring continues until you quit. Save any edited settings first." : "退出并重新打开 Relay 后生效。退出前监控继续运行，请先保存已编辑的设置。"
-        alert.addButton(withTitle:language == "en" ? "OK" : "好")
+        alert.messageText = language == "en" ? "English selected" : "한국어를 선택했습니다"
+        alert.informativeText = language == "en" ? "Quit and reopen Relay to apply. Monitoring continues until you quit. Save any edited settings first." : "설정을 저장하고 Relay를 종료한 뒤 다시 열면 적용됩니다. 종료 전까지 감시는 계속됩니다."
+        alert.addButton(withTitle:language == "en" ? "OK" : "확인")
         alert.beginSheetModal(for:window,completionHandler:nil)
     }
     func buildWindow() {
@@ -310,7 +311,7 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
         let separator = box(lineColor); separator.frame = NSRect(x:28,y:651,width:1024,height:1); root.addSubview(separator)
         makeQuota(L("五小时额度"),x:28,index:0); makeQuota(L("每周额度"),x:550,index:1)
         let listTitle = label(L("会话"),19,.semibold); listTitle.frame = NSRect(x:28,y:486,width:200,height:28); root.addSubview(listTitle)
-        let tip = label(L("勾选需要自动续接的会话"),12,.regular,muted); tip.frame = NSRect(x:28,y:465,width:400,height:20); root.addSubview(tip)
+        sessionTip = label(L("勾选需要自动续接的会话"),12,.regular,muted); sessionTip.frame = NSRect(x:28,y:465,width:400,height:20); root.addSubview(sessionTip)
         search = NSSearchField(frame:NSRect(x:330,y:478,width:200,height:29)); search.placeholderString = L("搜索会话名称"); search.delegate = self; root.addSubview(search)
         refreshButton = button(L("刷新"),self,#selector(refresh)); refreshButton.frame = NSRect(x:540,y:477,width:78,height:30); root.addSubview(refreshButton)
         let scroll = NSScrollView(frame:NSRect(x:28,y:205,width:590,height:250)); scroll.hasVerticalScroller = true; scroll.borderType = .noBorder
@@ -384,7 +385,9 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
         for view in root.subviews.dropFirst(controlsStart) { view.frame.origin.y -= 110 }
         enableInspector(false)
     }
+    var observationOnly:Bool { state["observation_only"] as? Bool == true }
     func enableInspector(_ selected:Bool) {
+        let selected = selected && !observationOnly
         watchButton.isEnabled = currentID != nil && connected && !busy
         goalOnly.isEnabled = selected && !busy; strategyChoice.isEnabled = selected && !busy
         let reserve = strategyChoice.indexOfSelectedItem == 1
@@ -397,6 +400,7 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
                 strategyHint.stringValue = currentGoalControl == true ? L("辅助功能恢复已启用；额度受限时尝试恢复。\nGoal 预算自动暂停暂未启用。") : L("当前仅观察 Goal，不会按预算自动暂停或恢复。\n请在 Codex 中操作 Goal。")
             }
         }
+        if observationOnly { strategyHint.stringValue = L("Desktop controls unavailable") }
         for view in reserveViews { view.isHidden = !reserve }
         for view in resumeViews { view.isHidden = !custom }
         windowChoice.isEnabled = selected && reserve && !busy; pauseField.isEnabled = selected && reserve && !busy
@@ -433,11 +437,15 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
             }
         }
         state = value; monitoring = value["monitoring"] as? Bool ?? false
-        setConnection(value["connected"] as? Bool ?? false, (value["connected"] as? Bool == true) ? L("已连接 Codex") : L("Codex 未连接"))
+        sessionTip.stringValue = observationOnly ? L("Select sessions to observe") : L("勾选需要自动续接的会话")
+        subtitle.stringValue = observationOnly ? L("Quota and session history") : L("续航接力 · 让任务在额度恢复后继续")
+        let online = value["connected"] as? Bool == true
+        setConnection(online, online ? (observationOnly ? L("Codex · Read only") : L("已连接 Codex")) : L("Codex 未连接"))
         let capability = value["goal_control"] as? [String:Any] ?? [:]
         goalControlButton.title = goalControlTitle(capability)
         goalControlButton.toolTip = (capability["reason"] as? String).map(L) ?? L("默认关闭；仅在明确启用后申请辅助功能权限。")
-        goalControlButton.isEnabled = !busy
+        goalControlButton.isEnabled = !busy && !observationOnly
+        if observationOnly { goalControlButton.title = L("Desktop controls offline") }
         let count = value["watched_count"] as? Int ?? 0
         monitorButton.title = monitoring ? L("暂停自动监控") : L("开始监控所选会话")
         let external = value["external_monitor"] as? Bool ?? false
@@ -456,16 +464,22 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
         let snapshot = buckets["codex"] ?? (quotas["rateLimits"] as? [String:Any] ?? [:])
         for (index,key) in ["primary","secondary"].enumerated() {
             let q = snapshot[key] as? [String:Any] ?? [:]
-            if let used = q["usedPercent"] as? Double {
+            if let used = (q["usedPercent"] as? NSNumber)?.doubleValue {
                 let remaining = max(0,100-used); quotaValue[index].stringValue = String(format:L("%.0f%% 剩余"),remaining); quotaBars[index].doubleValue = used
                 quotaReset[index].stringValue = L("已用 \(Int(used))% · 刷新于 \(timeText(q["resetsAt"]))")
             } else { quotaValue[index].stringValue = "—"; quotaBars[index].doubleValue = 0; quotaReset[index].stringValue = L("暂时无法读取额度") }
-            quotaReset[index].toolTip = (RelayLanguage.current == "en" ? "Quota actually checked: " : "额度实际读取时间：") + timeText(value["quota_checked_at"])
-            if let minutes = q["windowDurationMins"] as? Int {
+            quotaReset[index].toolTip = (RelayLanguage.current == "en" ? "Quota actually checked: " : "한도 조회 시각 · ") + timeText(value["quota_checked_at"])
+            quotaTitle[index].stringValue = index == 0 ? L("五小时额度") : L("每周额度")
+            if index == 1 && online && snapshot["primary"] is [String:Any] && q.isEmpty {
+                quotaTitle[index].stringValue = L("Additional quota")
+                quotaReset[index].stringValue = L("No additional window reported")
+            } else if let minutes = q["windowDurationMins"] as? Int {
                 if minutes >= 1440 { quotaTitle[index].stringValue = L("\(minutes/1440) 天额度") } else { quotaTitle[index].stringValue = L("\(minutes/60) 小时额度") }
             }
         }
-        menuQuota.title = L("额度 · 五小时 \(quotaValue[0].stringValue) / 每周 \(quotaValue[1].stringValue)")
+        menuQuota.title = quotaTitle.indices.filter { quotaValue[$0].stringValue != "—" }
+            .map { quotaTitle[$0].stringValue + " " + quotaValue[$0].stringValue }.joined(separator:" / ")
+        if menuQuota.title.isEmpty { menuQuota.title = L("额度尚未读取") }
         allThreads = value["threads"] as? [[String:Any]] ?? []; filterThreads()
         if let id = currentID, let t = allThreads.first(where:{$0["id"] as? String == id}) { populate(t) }
         let events = value["events"] as? [[String:Any]] ?? []
@@ -478,10 +492,12 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
         }.joined(separator:"\n")
         let scheduler = value["schedule"] as? [String:Any] ?? [:]
         let scheduleMode = scheduleModeText(scheduler["mode"] as? String ?? "")
-        if RelayLanguage.current == "en" {
+        if observationOnly && online {
+            footer.stringValue = L("Observation mode notice")
+        } else if RelayLanguage.current == "en" {
             footer.stringValue = "\(monitoring ? "Monitoring" : "Monitoring paused") · selected \(count) · waiting \(waiting) · \(scheduleMode) · next: \(timeText(value["next_check_at"])) · last successful check: \(timeText(value["last_cycle"]))"
         } else {
-            footer.stringValue = "\(monitoring ? "监控中" : "监控已暂停") · 已选 \(count) 个会话 · 等待恢复 \(waiting) · \(scheduleMode) · 下次：\(timeText(value["next_check_at"])) · 上次检查成功：\(timeText(value["last_cycle"]))"
+            footer.stringValue = "\(monitoring ? "감시 중" : "감시 일시정지") · 선택 \(count)개 · 대기 \(waiting)개 · \(scheduleMode) · 다음 확인 \(timeText(value["next_check_at"])) · 마지막 확인 성공 \(timeText(value["last_cycle"]))"
         }
         if let error = value["error"] as? String, !error.isEmpty { footer.stringValue = L(error); footer.textColor = .systemRed } else if external { footer.stringValue = L("另一个 Relay 实例正在监控；请先在原窗口暂停，或在其终端按 Ctrl+C。"); footer.textColor = muted } else if unavailable > 0 { footer.stringValue = L("\(unavailable) 个所选会话尚未连接，请在 Codex 中打开后刷新。"); footer.textColor = muted } else { footer.textColor = muted }
     }
@@ -573,6 +589,7 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
             windowChoice.selectItem(at:(p["window"] as? String == "secondary") ? 1 : 0)
         }
         if !dirty { notice.stringValue = selected ? L("已选择此会话；修改后点击保存。") : L("先勾选会话，再设置策略。") }
+        if observationOnly { notice.stringValue = L("Observation settings locked") }
         enableInspector(selected)
     }
     func populateObservation(_ t:[String:Any]) {
@@ -586,7 +603,7 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
         relayStatus.stringValue = L("Relay：") + (relay == "unknown" ? L("尚未检查") : statusText(relay))
         let control = o["goal_control"] as? Bool ?? t["goal_control"] as? Bool
         currentGoalStatus = goal; currentGoalControl = control; currentGoalPauseControl = o["goal_pause_control"] as? Bool ?? t["goal_pause_control"] as? Bool
-        goalCapability.isHidden = goal == "none"
+        goalCapability.isHidden = observationOnly || goal == "none"
         if control == false {
             let global = state["goal_control"] as? [String:Any] ?? [:]
             if global["enabled"] as? Bool == false {
@@ -599,9 +616,9 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
         openCodexButton.isEnabled = codexThreadURL(t["id"] as? String ?? currentID) != nil
         let reason = o["reason"] as? String ?? t["live_error"] as? String ?? L("等待读取状态；会话轮次与 Goal 状态分别确认。")
         let schedule = o["schedule"] as? [String:Any] ?? [:]
-        let scheduledLine = schedule.isEmpty ? "" : scheduleModeText(schedule["mode"] as? String ?? "") + (RelayLanguage.current == "en" ? " · next: " : " · 下次：") + timeText(schedule["next_check_at"])
+        let scheduledLine = schedule.isEmpty ? "" : scheduleModeText(schedule["mode"] as? String ?? "") + (RelayLanguage.current == "en" ? " · next: " : " · 다음 확인 ") + timeText(schedule["next_check_at"])
         observationReason.stringValue = L(reason) + (scheduledLine.isEmpty ? "" : "\n" + scheduledLine)
-        observationReason.toolTip = L(reason) + "\n" + scheduledLine + "\n" + (schedule["reason"] as? String ?? "") + L("\n状态读取：") + timeText(o["checked_at"])
+        observationReason.toolTip = L(reason) + "\n" + scheduledLine + "\n" + L(schedule["reason"] as? String ?? "") + L("\n状态读取：") + timeText(o["checked_at"])
         for field in [detailStatus!,goalStatus!,relayStatus!] { field.toolTip = field.stringValue }
         enableInspector(watchButton.state == .on)
     }
@@ -673,13 +690,13 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
         let p = state["polling"] as? [String:Any] ?? [:]
         let alert = NSAlert()
         let english = RelayLanguage.current == "en"
-        alert.messageText = english ? "Monitoring Settings" : "监控频率设置"
-        alert.informativeText = english ? "Seconds. Saved changes apply to the next check. Waiting sessions use their own schedule. Automatic dashboard refresh reads cache only. A reset time alone never authorizes recovery." : "单位：秒。保存后下次检查生效。等待中的会话按各自时间调度，界面自动刷新仅读缓存。刷新时间本身不代表允许恢复。"
+        alert.messageText = english ? "Monitoring Settings" : "감시 설정"
+        alert.informativeText = english ? "Seconds. Saved changes apply to the next check. Waiting sessions use their own schedule. Automatic dashboard refresh reads cache only. A reset time alone never authorizes recovery." : "시간 단위는 초이며 다음 확인부터 적용됩니다. 대기 중인 세션은 각 일정에 따라 확인합니다. 화면 자동 새로고침은 캐시만 읽습니다. 초기화 시각만으로 작업을 재개하지 않습니다."
         let content = NSView(frame:NSRect(x:0,y:0,width:440,height:150))
         let specs:[(String,String,String,Int)] = [
-            ("check_seconds","Normal checks (10–300s)","常规监控检查（10–300 秒）",30),
-            ("ui_seconds","Dashboard refresh (20–300s)","界面刷新（20–300 秒）",60),
-            ("quota_wait_seconds","Waiting probes (60–1800s)","等待状态探测（60–1800 秒）",300)]
+            ("check_seconds","Normal checks (10–300s)","정기 확인(10~300초)",30),
+            ("ui_seconds","Dashboard refresh (20–300s)","화면 새로고침(20~300초)",60),
+            ("quota_wait_seconds","Waiting probes (60–1800s)","대기 중 확인(60~1800초)",300)]
         var fields:[NSTextField] = []
         for (index,spec) in specs.enumerated() {
             let title = label(english ? spec.1 : spec.2,12)
@@ -687,19 +704,19 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
             let field = NSTextField(string:String(p[spec.0] as? Int ?? spec.3))
             field.frame = NSRect(x:330,y:CGFloat(113-index*35),width:90,height:25);content.addSubview(field);fields.append(field)
         }
-        let early = NSButton(checkboxWithTitle:english ? "Check for early quota resets" : "低频检查提前重置的额度",target:nil,action:nil)
+        let early = NSButton(checkboxWithTitle:english ? "Check for early quota resets" : "한도가 일찍 초기화됐는지 확인",target:nil,action:nil)
         early.frame = NSRect(x:0,y:0,width:440,height:26)
         early.state = (p["early_reset_checks"] as? Bool ?? true) ? .on : .off
-        early.toolTip = english ? "If off, known reset waits sleep until the saved reset time. Remaining-threshold policies and unknown reset times still need periodic checks." : "关闭后，已知刷新时间的等待直接睡到该时间。按剩余额度阈值恢复或刷新时间未知时，仍需低频检查。"
+        early.toolTip = english ? "If off, known reset waits sleep until the saved reset time. Remaining-threshold policies and unknown reset times still need periodic checks." : "끄면 저장된 초기화 시각까지 기다립니다. 잔여량 기준을 사용하거나 초기화 시각을 모르면 주기적으로 확인합니다."
         content.addSubview(early)
         alert.accessoryView = content
-        alert.addButton(withTitle:english ? "Save" : "保存")
-        alert.addButton(withTitle:english ? "Cancel" : "取消")
+        alert.addButton(withTitle:english ? "Save" : "저장")
+        alert.addButton(withTitle:english ? "Cancel" : "취소")
         alert.beginSheetModal(for:window) { [weak self] result in
             guard result == .alertFirstButtonReturn, let self = self else { return }
             var payload:[String:Any] = [:]
             for (index,spec) in specs.enumerated() {
-                guard let number = Int(fields[index].stringValue) else { self.displayError(english ? "Enter whole seconds within the displayed ranges." : "请输入范围内的整数秒数。"); return }
+                guard let number = Int(fields[index].stringValue) else { self.displayError(english ? "Enter whole seconds within the displayed ranges." : "표시된 범위 내에서 초 단위 정수를 입력하세요."); return }
                 payload[spec.0] = number
             }
             payload["early_reset_checks"] = early.state == .on
@@ -820,7 +837,7 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
         toggleMonitor(); checks["pause_updates_window"] = !monitoring && monitorButton.title == L("开始监控所选会话")
         window.performClose(nil); checks["close_keeps_menu_bar"] = !window.isVisible && statusItem.button != nil
         showWindow()
-        checks["reset_schedule_wording"] = scheduleModeText("reset_wait") == (RelayLanguage.current == "en" ? "Waiting for reset" : "等待刷新时间")
+        checks["reset_schedule_wording"] = scheduleModeText("reset_wait") == (RelayLanguage.current == "en" ? "Waiting for reset" : "초기화 대기")
         let scheduled:[String:Any] = ["goal_status":"paused","turn_status":"interrupted","relay_status":"waiting","reason":"Policy pause","schedule":["mode":"reset_wait","next_check_at":1791979000]]
         populateObservation(["observation":scheduled])
         checks["selected_schedule_visible"] = observationReason.stringValue.contains(scheduleModeText("reset_wait")) && observationReason.stringValue.contains(timeText(1791979000))
@@ -836,6 +853,12 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
         var cachedFixture = backend.fixture; cachedFixture["cached"] = true
         apply(cachedFixture)
         checks["cached_auto_selection_does_not_read_detail"] = backend.lastMockAction == "state" && currentID != nil
+        var readOnly = backend.fixture
+        readOnly["observation_only"] = true
+        readOnly["quotas"] = ["rateLimits":["primary":["windowDurationMins":10080,"usedPercent":23]]]
+        apply(readOnly)
+        checks["read_only_connection"] = connected && !goalControlButton.isEnabled && !strategyChoice.isEnabled && connection.stringValue.contains(L("Codex · Read only"))
+        checks["weekly_only_quota"] = quotaTitle[0].stringValue == L("7 天额度") && quotaTitle[1].stringValue == L("Additional quota") && menuQuota.title.contains("77")
         let result:[String:Any] = ["checks":checks,"passed":checks.values.allSatisfy{$0}]
         if let path = uiTestPath, let data = try? JSONSerialization.data(withJSONObject:result,options:[.prettyPrinted,.sortedKeys]) { try? data.write(to:URL(fileURLWithPath:path)); print(String(data:data,encoding:.utf8) ?? "") }
         NSApp.terminate(nil)

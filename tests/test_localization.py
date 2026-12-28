@@ -17,7 +17,10 @@ class LocalizationTest(unittest.TestCase):
   source=(ROOT/'macos/RelayApp.swift').read_text()
   self.assertIn('inspectorTitle.stringValue = t["name"] as? String',source)
   self.assertIn('text.string = evidenceText()',source)
- def test_english_default_and_explicit_language_switch(self):
+ def test_system_language_and_explicit_language_switch(self):
   source=(ROOT/'macos/Localization.swift').read_text()
+  self.assertIn('Locale.preferredLanguages',source)
+  korean=json.loads((ROOT/'locales/ko.json').read_text())
+  self.assertTrue(all(value and not any('\u4e00'<=c<='\u9fff' for c in value) for value in korean.values()))
   self.assertIn('static var current = "en"',source)
-  self.assertIn('["en","zh"].contains',source)
+  self.assertIn('["en","ko"].contains',source)
