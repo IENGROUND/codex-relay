@@ -6,6 +6,10 @@ from codex_autoresume.gui_service import RelayService
 from codex_autoresume.lease import MonitorLease
 from test_daemon import FakeClient
 
+async def empty_timeline():
+    return []
+
+
 class GUIClient(FakeClient):
     def __init__(self):
         super().__init__(thread_status='idle')
@@ -21,7 +25,7 @@ class GUIServiceTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.client = GUIClient()
-        self.service = RelayService(Path(self.temp.name)/'gui.sqlite3',self.client)
+        self.service = RelayService(Path(self.temp.name)/'gui.sqlite3', self.client, timeline_fetch=empty_timeline)
     async def asyncTearDown(self):
         await self.service.close()
         self.temp.cleanup()

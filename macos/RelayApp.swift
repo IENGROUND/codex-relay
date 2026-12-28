@@ -173,6 +173,8 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
     var applyingCachedState = false
     var currentGoalStatus = "unknown", currentGoalControl: Bool?, currentGoalPauseControl: Bool?
     var timer: Timer?
+    var sleepObservers: [NSObjectProtocol] = []
+    var systemSleeping = false
     var demoStatePath: String?
     var demoStateData: Data?
     var previewPath: String?
@@ -225,6 +227,12 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
             return
         }
         if backend.mock { apply(backend.fixture); if uiTestPath != nil { runUITest() } else { selectRow(0); renderPreview() }; return }
+        let notifications = NSWorkspace.shared.notificationCenter
+        for (name, sleeping) in [(NSWorkspace.willSleepNotification, true), (NSWorkspace.didWakeNotification, false)] {
+            sleepObservers.append(notifications.addObserver(forName:name, object:nil, queue:.main) { [weak self] _ in
+                self?.setSystemSleeping(sleeping)
+            })
+        }
         refresh()
         timer = Timer.scheduledTimer(withTimeInterval:60, repeats:true) { [weak self] _ in
             guard let self = self, !self.busy else { return }; self.refreshState(force:false)
@@ -232,7 +240,18 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender:NSApplication)->Bool { return false }
     func applicationShouldHandleReopen(_ sender:NSApplication, hasVisibleWindows flag:Bool)->Bool { showWindow(); return true }
-    func applicationWillTerminate(_ notification:Notification) { timer?.invalidate(); backend.close() }
+    func applicationWillTerminate(_ notification:Notification) {
+        timer?.invalidate()
+        for observer in sleepObservers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
+        backend.close()
+    }
+
+    func setSystemSleeping(_ sleeping:Bool) {
+        systemSleeping = sleeping
+        if backend.process?.isRunning == true {
+            backend.request("system_sleep", ["sleeping":sleeping]) { _,_,_ in }
+        }
+    }
 
     func buildMenu() {
         let main = NSMenu(), app = NSMenu(), item = NSMenuItem()
@@ -395,7 +414,7 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
     }
     @objc func refresh() { refreshState(force:true) }
     func refreshState(force:Bool) {
-        guard !busy else { return }
+        guard !busy, !systemSleeping else { return }
         refreshButton.isEnabled = false
         backend.request("state",["force":force]) { [weak self] ok,result,error in
             guard let self = self else { return }; self.refreshButton.isEnabled = true
