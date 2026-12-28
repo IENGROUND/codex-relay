@@ -145,6 +145,11 @@ final class Backend {
             if action == "detail" { completion(true,["status":"idle", "turn_status":"completed", "model":"gpt-6-luna"],""); return }
             if action == "polling" { fixture["polling"] = params }
             if action == "monitor" { fixture["monitoring"] = params["enabled"] as? Bool ?? false }
+            if action == "orca_permission", let tid = params["thread_id"] as? String {
+                var threads = fixture["threads"] as? [[String:Any]] ?? []
+                if let index = threads.firstIndex(where:{$0["id"] as? String == tid}) { threads[index]["orca_enabled"] = params["enabled"] }
+                fixture["threads"] = threads
+            }
             if action == "watch", let tid = params["thread_id"] as? String {
                 var threads = fixture["threads"] as? [[String:Any]] ?? []
                 if let index = threads.firstIndex(where:{$0["id"] as? String == tid}) { threads[index]["selected"] = params["enabled"] as? Bool ?? false }
@@ -178,6 +183,7 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
     var window: NSWindow!
     var root: NSView!
     var statusItem: NSStatusItem!
+    static let hideDockIconKey = "RelayHideDockIcon"
     var menu: NSMenu!
     var menuStatus: NSMenuItem!, menuQuota: NSMenuItem!, menuToggle: NSMenuItem!
     var connection: NSTextField!, subtitle: NSTextField!, footer: NSTextField!
@@ -193,6 +199,7 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
     var goalStatus: NSTextField!, relayStatus: NSTextField!, observationReason: NSTextField!, goalCapability: NSTextField!
     var openCodexButton: NSButton!, evidenceButton: NSButton!
     var currentObservation: [String:Any] = [:]
+    var orcaPermission: NSButton!
     var watchButton: NSButton!, goalOnly: NSButton!, strategyChoice: NSPopUpButton!, windowChoice: NSPopUpButton!, recoveryChoice: NSPopUpButton!
     var strategyHint: NSTextField!, reserveViews: [NSView] = [], resumeViews: [NSView] = []
     var pauseField: NSTextField!, resumeField: NSTextField!, saveButton: NSButton!, notice: NSTextField!
@@ -287,6 +294,7 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
     func buildMenu() {
         let main = NSMenu(), app = NSMenu(), item = NSMenuItem()
         app.addItem(withTitle:L("关于 Codex Relay"), action:#selector(about), keyEquivalent:"").target = self
+        app.addItem(withTitle:L("How to use"), action:#selector(showUsage), keyEquivalent:"").target = self
         app.addItem(withTitle:RelayLanguage.current == "en" ? "Monitoring Settings…" : "감시 설정…",action:#selector(configurePolling),keyEquivalent:",").target = self
         app.addItem(NSMenuItem.separator())
         app.addItem(withTitle:L("退出 Codex Relay"), action:#selector(quit), keyEquivalent:"q").target = self
@@ -311,10 +319,22 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
         menu.addItem(withTitle:L("打开控制台"), action:#selector(showWindow), keyEquivalent:"").target = self
         menuToggle = NSMenuItem(title:L("开始监控所选会话"), action:#selector(toggleMonitor), keyEquivalent:""); menuToggle.target = self; menu.addItem(menuToggle)
         menu.addItem(withTitle:L("刷新额度与会话"), action:#selector(refresh), keyEquivalent:"").target = self
+        menu.addItem(withTitle:L("How to use"), action:#selector(showUsage), keyEquivalent:"").target = self
         menu.addItem(withTitle:RelayLanguage.current == "en" ? "Monitoring Settings…" : "감시 설정…",action:#selector(configurePolling),keyEquivalent:"").target = self
         menu.addItem(NSMenuItem.separator())
         menu.addItem(withTitle:L("退出 Codex Relay"), action:#selector(quit), keyEquivalent:"").target = self
+        let dockItem = menu.insertItem(withTitle:L("Hide Dock Icon"), action:#selector(toggleDockIcon(_:)),
+                                       keyEquivalent:"", at:menu.items.count - 2)
+        dockItem.target = self
+        dockItem.state = NSApp.activationPolicy() == .accessory ? .on : .off
         statusItem.menu = menu
+    }
+    @objc func toggleDockIcon(_ sender:NSMenuItem) {
+        let hidden = NSApp.activationPolicy() != .accessory
+        guard NSApp.setActivationPolicy(hidden ? .accessory : .regular) else { return }
+        sender.state = hidden ? .on : .off
+        if !backend.mock { UserDefaults.standard.set(hidden, forKey:Self.hideDockIconKey) }
+        if window.isVisible { showWindow() }
     }
     @objc func useEnglish() { chooseLanguage("en") }
     @objc func useKorean() { chooseLanguage("ko") }
@@ -325,6 +345,15 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
         alert.informativeText = language == "en" ? "Quit and reopen Relay to apply. Monitoring continues until you quit. Save any edited settings first." : "설정을 저장하고 Relay를 종료한 뒤 다시 열면 적용됩니다. 종료 전까지 감시는 계속됩니다."
         alert.addButton(withTitle:language == "en" ? "OK" : "확인")
         alert.beginSheetModal(for:window,completionHandler:nil)
+    }
+    @objc func showUsage() {
+        showWindow()
+        guard window.attachedSheet == nil else { return }
+        let alert = NSAlert()
+        alert.messageText = L("Orca guide title")
+        alert.informativeText = L("Orca guide steps")
+        alert.addButton(withTitle:L("关闭"))
+        alert.beginSheetModal(for:window)
     }
     func buildWindow() {
         let bounds = NSRect(x:0,y:0,width:1160,height:790)
@@ -384,8 +413,11 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
         sidebar.addSubview(goalControlButton)
 
         listTitle = label("",23,.semibold)
-        listTitle.frame = NSRect(x:280,y:735,width:440,height:34)
+        listTitle.frame = NSRect(x:280,y:735,width:340,height:34)
         root.addSubview(listTitle)
+        let usageButton = button(L("How to use"),self,#selector(showUsage))
+        usageButton.frame = NSRect(x:624,y:734,width:100,height:32)
+        root.addSubview(usageButton)
         subtitle = label("",12,.regular,muted)
         subtitle.frame = NSRect(x:281,y:711,width:439,height:21)
         subtitle.lineBreakMode = .byTruncatingMiddle
@@ -490,6 +522,10 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
         root.addSubview(policyHeading)
         watchButton = NSButton(checkboxWithTitle:L("监控这个会话"),target:self,action:#selector(inspectorWatch)); watchButton.frame = NSRect(x:766,y:417,width:370,height:25); root.addSubview(watchButton)
         goalOnly = NSButton(checkboxWithTitle:L("仅监控含 Goal 的会话"),target:self,action:#selector(policyChanged)); goalOnly.frame = NSRect(x:766,y:389,width:370,height:25); goalOnly.toolTip = L("仅筛选具有正式 Goal 的会话，不代表 Relay 可控制 Goal。当前 Goal 恢复须在 Codex 中手动操作。"); root.addSubview(goalOnly)
+        orcaPermission = NSButton(checkboxWithTitle:L("Allow Orca IPC auto-resume"), target:self, action:#selector(toggleOrcaPermission))
+        orcaPermission.frame = goalOnly.frame
+        orcaPermission.isHidden = true
+        root.addSubview(orcaPermission)
         let separator = box(lineColor); separator.frame = NSRect(x:768,y:483,width:370,height:1); root.addSubview(separator)
         strategyChoice = NSPopUpButton(frame:NSRect(x:765,y:349,width:375,height:30)); strategyChoice.addItems(withTitles:[L("额度耗尽后自动续接"), L("提前保留额度")]); strategyChoice.target = self; strategyChoice.action = #selector(policyChanged); root.addSubview(strategyChoice)
         strategyHint = label("",11,.regular,muted); strategyHint.frame = NSRect(x:768,y:303,width:370,height:42); strategyHint.maximumNumberOfLines = 2; strategyHint.lineBreakMode = .byWordWrapping; root.addSubview(strategyHint)
@@ -509,7 +545,14 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
     }
     var observationOnly:Bool { state["observation_only"] as? Bool == true }
     func enableInspector(_ selected:Bool) {
-        let selected = selected && !observationOnly
+        let row = allThreads.first { $0["id"] as? String == currentID }
+        let granted = row?["orca_enabled"] as? Bool == true
+        let available = row?["orca_available"] as? Bool == true
+        orcaPermission.isHidden = !available && !granted
+        orcaPermission.state = granted ? .on : .off
+        orcaPermission.isEnabled = selected && !busy && (granted || connected)
+        goalOnly.isHidden = !orcaPermission.isHidden
+        let selected = selected && !observationOnly && !granted
         watchButton.isEnabled = currentID != nil && connected && !busy
         goalOnly.isEnabled = selected && !busy; strategyChoice.isEnabled = selected && !busy
         let reserve = strategyChoice.indexOfSelectedItem == 1
@@ -523,6 +566,9 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
             }
         }
         if observationOnly { strategyHint.stringValue = L("Desktop controls unavailable") }
+        if !orcaPermission.isHidden {
+            strategyHint.stringValue = L(granted && !available ? "Orca chat unavailable" : "Orca resume scope")
+        }
         for view in reserveViews { view.isHidden = !reserve }
         for view in resumeViews { view.isHidden = !custom }
         windowChoice.isEnabled = selected && reserve && !busy; pauseField.isEnabled = selected && reserve && !busy
@@ -561,12 +607,20 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
         }
         state = value; monitoring = value["monitoring"] as? Bool ?? false
         let online = value["connected"] as? Bool == true
-        setConnection(online, online ? (observationOnly ? L("Codex · Read only") : L("已连接 Codex")) : L("Codex 未连接"))
+        let rows = value["threads"] as? [[String:Any]] ?? []
+        let hasOrca = rows.contains { $0["orca_available"] as? Bool == true }
+        let orcaActive = rows.contains { $0["orca_enabled"] as? Bool == true && $0["orca_available"] as? Bool == true }
+        setConnection(online, online ? (orcaActive ? L("Codex + Orca connected") : observationOnly ? L("Codex · Read only") : L("已连接 Codex")) : L("Codex 未连接"))
+        if hasOrca { connection.toolTip = L("Orca permission guide") }
         let capability = value["goal_control"] as? [String:Any] ?? [:]
         goalControlButton.title = goalControlTitle(capability)
         goalControlButton.toolTip = (capability["reason"] as? String).map(L) ?? L("默认关闭；仅在明确启用后申请辅助功能权限。")
         goalControlButton.isEnabled = !busy && !observationOnly
-        if observationOnly { goalControlButton.title = L("Desktop controls offline") }
+        if observationOnly {
+            goalControlButton.title = L(hasOrca ? "Orca IPC permissions…" : "Desktop controls offline")
+            goalControlButton.isEnabled = hasOrca && !busy
+            if hasOrca { goalControlButton.toolTip = L("Orca permission guide") }
+        }
         let count = value["watched_count"] as? Int ?? 0
         monitorButton.title = monitoring ? L("暂停自动监控") : L("开始监控所选会话")
         let external = value["external_monitor"] as? Bool ?? false
@@ -601,7 +655,7 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
         menuQuota.title = quotaTitle.indices.filter { quotaValue[$0].stringValue != "—" }
             .map { quotaTitle[$0].stringValue + " " + quotaValue[$0].stringValue }.joined(separator:" / ")
         if menuQuota.title.isEmpty { menuQuota.title = L("额度尚未读取") }
-        allThreads = value["threads"] as? [[String:Any]] ?? []
+        allThreads = rows
         updateProjects()
         filterThreads()
         if let id = currentID, let t = allThreads.first(where:{$0["id"] as? String == id}) { populate(t) }
@@ -609,7 +663,7 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
         let scheduler = value["schedule"] as? [String:Any] ?? [:]
         let scheduleMode = scheduleModeText(scheduler["mode"] as? String ?? "")
         if observationOnly && online {
-            footer.stringValue = L("Observation mode notice")
+            footer.stringValue = L(hasOrca ? "Orca permission guide" : "Observation mode notice")
         } else if RelayLanguage.current == "en" {
             footer.stringValue = "\(monitoring ? "Monitoring" : "Monitoring paused") · selected \(count) · waiting \(waiting) · \(scheduleMode) · next: \(timeText(value["next_check_at"])) · last successful check: \(timeText(value["last_cycle"]))"
         } else {
@@ -618,7 +672,7 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
         if let error = value["error"] as? String, !error.isEmpty { footer.stringValue = L(error); footer.textColor = .systemRed } else if external { footer.stringValue = L("另一个 Relay 实例正在监控；请先在原窗口暂停，或在其终端按 Ctrl+C。"); footer.textColor = muted } else if unavailable > 0 { footer.stringValue = L("\(unavailable) 个所选会话尚未连接，请在 Codex 中打开后刷新。"); footer.textColor = muted } else { footer.textColor = muted }
     }
     func projectPath(_ thread:[String:Any]) -> String {
-        guard let path = thread["cwd"] as? String, !path.isEmpty else { return "" }
+        guard let path = (thread["project_path"] ?? thread["cwd"]) as? String, !path.isEmpty else { return "" }
         return (path as NSString).expandingTildeInPath
     }
 
@@ -705,6 +759,7 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
         visibleThreads = scoped.filter {
             query.isEmpty || ($0["name"] as? String ?? "").localizedCaseInsensitiveContains(query)
                 || projectPath($0).localizedCaseInsensitiveContains(query)
+                || ($0["cwd"] as? String ?? "").localizedCaseInsensitiveContains(query)
         }
         listTitle.stringValue = selectedProject.map(projectName) ?? L("所有会话")
         subtitle.stringValue = selectedProject.flatMap { $0.isEmpty ? nil : ($0 as NSString).abbreviatingWithTildeInPath }
@@ -835,6 +890,9 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
             notice.textColor = muted
         }
         if observationOnly { notice.stringValue = L("Observation settings locked"); notice.textColor = muted }
+        if t["orca_available"] as? Bool == true || t["orca_enabled"] as? Bool == true {
+            notice.stringValue = L(t["orca_enabled"] as? Bool == true ? "Orca permission granted" : selected ? "Orca permission optional" : "Orca permission required")
+        }
         enableInspector(selected)
     }
     func populateObservation(_ t:[String:Any]) {
@@ -895,6 +953,10 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
         focusThread(id)
         mutate("watch",["thread_id":id,"enabled":sender.state == .on])
     }
+    @objc func toggleOrcaPermission() {
+        guard let id = currentID else { return }
+        mutate("orca_permission", ["thread_id":id, "enabled":orcaPermission.state == .on])
+    }
     @objc func inspectorWatch() {
         guard let id = currentID else { return }; mutate("watch",["thread_id":id,"enabled":watchButton.state == .on])
     }
@@ -923,6 +985,26 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
     }
     func setGoalControl(_ enabled:Bool) { mutate("goal_control",["enabled":enabled,"request_permission":enabled]) }
     @objc func configureGoalControl() {
+        if observationOnly {
+            let alert = NSAlert()
+            alert.messageText = L("Orca IPC permissions…")
+            guard let id = currentID, !orcaPermission.isHidden, orcaPermission.isEnabled else {
+                alert.informativeText = L("Orca permission guide")
+                alert.addButton(withTitle:L("关闭"))
+                alert.beginSheetModal(for:window)
+                return
+            }
+            let grant = orcaPermission.state != .on
+            alert.informativeText = inspectorTitle.stringValue + "\n\n" + L("Orca resume scope")
+            alert.addButton(withTitle:L(grant ? "Allow Orca IPC auto-resume" : "Revoke Orca IPC"))
+            alert.addButton(withTitle:L("取消"))
+            alert.beginSheetModal(for:window) { [weak self] result in
+                if result == .alertFirstButtonReturn && self?.currentID == id {
+                    self?.mutate("orca_permission", ["thread_id":id, "enabled":grant])
+                }
+            }
+            return
+        }
         let alert = NSAlert(); alert.messageText = L("Goal 辅助功能控制")
         alert.informativeText = L("此功能默认关闭，需要在 macOS 辅助功能中授权。启用后，在“提前保留额度”策略下会按阈值暂停 Goal；满足恢复条件时会切换到对应 Codex 窗口，并仅点击核验过的目标恢复按钮。不会删除目标或恢复你手动暂停的 Goal。权限不足或按钮无法确认时停止操作。\n\n") + L((state["goal_control"] as? [String:Any])?["reason"] as? String ?? "Not enabled.")
         alert.addButton(withTitle:L("启用并申请权限")); alert.addButton(withTitle:L("关闭此功能")); alert.addButton(withTitle:L("取消"))
@@ -1061,7 +1143,11 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
         // Restore the fixture selection count before the existing start/stop checks.
         backend.request("watch",["thread_id":"preview-two","enabled":false]) { _,result,_ in self.apply(result) }
         checks["save_and_notice_above_footer"] = saveButton.frame.minY >= 62 && notice.frame.minY >= 62
-        checks["menu_bar_created"] = statusItem.button != nil && menu.items.count == 9
+        checks["menu_bar_created"] = statusItem.button != nil && menu.items.count == 11
+        checks["usage_menu"] = menu.items.contains { $0.action == #selector(showUsage) }
+        let usage = root.subviews.compactMap { $0 as? NSButton }.first { $0.action == #selector(showUsage) }
+        checks["usage_button"] = usage?.title == L("How to use") && listTitle.frame.maxX <= (usage?.frame.minX ?? 0)
+        checks["usage_instructions"] = ["刷新","监控这个会话","Allow Orca IPC auto-resume","开始监控所选会话"].allSatisfy { L("Orca guide steps").contains(L($0)) }
         checks["quota_values_render"] = quotaValue[0].stringValue.contains("84") && quotaValue[1].stringValue.contains("35")
         search.stringValue = L("接口"); filterThreads(); checks["search_filters"] = visibleThreads.count == 1
         search.stringValue = ""; filterThreads(); selectRow(0)
@@ -1089,7 +1175,22 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
         monitorButton.performClick(nil); checks["start_updates_menu"] = monitoring && menuToggle.title == L("暂停自动监控")
         toggleMonitor(); checks["pause_updates_window"] = !monitoring && monitorButton.title == L("开始监控所选会话")
         window.performClose(nil); checks["close_keeps_menu_bar"] = !window.isVisible && statusItem.button != nil
+        if let dockItem = menu.items.first(where:{ $0.action == #selector(toggleDockIcon(_:)) }),
+           let openItem = menu.items.first(where:{ $0.action == #selector(showWindow) }) {
+            if NSApp.activationPolicy() == .accessory { toggleDockIcon(dockItem) }
+            toggleDockIcon(dockItem)
+            checks["dock_hidden_from_menu"] = NSApp.activationPolicy() == .accessory && dockItem.state == .on && !window.isVisible
+            menu.performActionForItem(at:menu.index(of:openItem))
+            checks["menu_reopens_window_with_dock_hidden"] = window.isVisible && NSApp.activationPolicy() == .accessory
+            toggleDockIcon(dockItem)
+            checks["dock_restored_from_menu"] = NSApp.activationPolicy() == .regular && dockItem.state == .off && window.isVisible
+        } else {
+            checks["dock_menu_missing"] = false
+        }
         showWindow()
+        usage?.performClick(nil)
+        checks["usage_sheet"] = window.attachedSheet != nil
+        if let sheet = window.attachedSheet { window.endSheet(sheet) }
         checks["reset_schedule_wording"] = scheduleModeText("reset_wait") == (RelayLanguage.current == "en" ? "Waiting for reset" : "초기화 대기")
         let scheduled:[String:Any] = ["goal_status":"paused","turn_status":"interrupted","relay_status":"waiting","reason":"Policy pause","schedule":["mode":"reset_wait","next_check_at":1791979000]]
         populateObservation(["observation":scheduled])
@@ -1109,16 +1210,20 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
         var projectFixture = cachedFixture
         projectFixture["threads"] = [
             ["id":"a","name":"One","cwd":"/work/client","selected":true],
-            ["id":"b","name":"Two","cwd":"/work/client","selected":false],
+            ["id":"b","name":"Two","cwd":"/trees/topic","project_path":"/work/client","selected":false],
             ["id":"c","name":"Three","cwd":"/other/client","selected":false],
             ["id":"d","name":"Four","selected":false]
         ]
-        projectFixture["events"] = [["thread_id":"a","message":"event-a"],["thread_id":"c","message":"event-c"]]
+        projectFixture["events"] = [["thread_id":"a","message":"event-a"],["thread_id":"b","message":"event-b"],["thread_id":"c","message":"event-c"]]
         apply(projectFixture)
         let folders = projectList.subviews.compactMap { $0 as? NSButton }
         checks["project_groups_by_full_path"] = folders.count == 3 && folders.contains { $0.title.contains("/work/client") }
         folders.first { $0.identifier?.rawValue == "/work/client" }?.performClick(nil)
         checks["project_filters_sessions_and_activity"] = visibleThreads.count == 2 && eventText.string.contains("event-a") && !eventText.string.contains("event-c")
+        checks["worktree_activity_in_main_project"] = eventText.string.contains("event-b")
+        search.stringValue = "topic"; filterThreads()
+        checks["worktree_path_search"] = visibleThreads.count == 1 && visibleThreads.first?["id"] as? String == "b"
+        search.stringValue = ""; filterThreads()
         watchedOnly.performClick(nil)
         checks["watched_filter_within_project"] = visibleThreads.count == 1 && currentID == "a"
         watchedOnly.performClick(nil)
@@ -1147,6 +1252,13 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
         apply(readOnly)
         checks["read_only_connection"] = connected && !goalControlButton.isEnabled && !strategyChoice.isEnabled && connection.stringValue.contains(L("Codex · Read only"))
         checks["weekly_only_quota"] = quotaTitle[0].stringValue == L("7 天额度") && quotaTitle[1].stringValue == L("Additional quota") && menuQuota.title.contains("77")
+        readOnly["threads"] = [["id":"local","name":"Orca","selected":true,"orca_available":true,"orca_enabled":true]]
+        backend.fixture = readOnly
+        apply(readOnly)
+        checks["orca_permission_menu"] = goalControlButton.isEnabled && goalControlButton.title == L("Orca IPC permissions…")
+        checks["orca_permission_per_session"] = !orcaPermission.isHidden && orcaPermission.isEnabled && orcaPermission.state == .on && !strategyChoice.isEnabled
+        orcaPermission.performClick(nil)
+        checks["orca_permission_revocation"] = orcaPermission.state == .off && backend.lastMockAction == "orca_permission" && backend.lastMockParams["thread_id"] as? String == "local" && backend.lastMockParams["enabled"] as? Bool == false
         let result:[String:Any] = ["checks":checks,"passed":checks.values.allSatisfy{$0}]
         if let path = uiTestPath, let data = try? JSONSerialization.data(withJSONObject:result,options:[.prettyPrinted,.sortedKeys]) { try? data.write(to:URL(fileURLWithPath:path)); print(String(data:data,encoding:.utf8) ?? "") }
         NSApp.terminate(nil)
@@ -1193,7 +1305,8 @@ if let index = CommandLine.arguments.firstIndex(of:"--render-icon"), CommandLine
 }
 
 let app = NSApplication.shared
-app.setActivationPolicy(.regular)
+let hideDockIcon = UserDefaults.standard.bool(forKey:RelayApp.hideDockIconKey)
+app.setActivationPolicy(hideDockIcon ? .accessory : .regular)
 let delegate = RelayApp()
 app.delegate = delegate
 app.run()

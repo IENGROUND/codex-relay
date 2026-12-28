@@ -10,6 +10,7 @@ import logging
 import time
 import json
 from .protocol import AppServer, ProtocolError
+from . import orca
 from .rules import quota_failure, safe_to_resume, is_idle, quota_gate, state_name, quota_used, job_safe, reset_snapshot, strategy_gate, goal_episode, stale_goal_failure, completed_after_goal_revision, expected_turn_id, goal_recovery_key, goal_recovery_needed
 from .store import Store
 
@@ -53,7 +54,7 @@ class Watchdog:
         import copy
         latest=(thread.get('turns') or [{}])[-1]
         self.latest_threads[thread['id']]=copy.deepcopy(dict(id=thread['id'],name=thread.get('name'),
-            observation_only=thread.get('observation_only',False),
+            observation_only=thread.get('observation_only',False),orca_session=thread.get('orca_session'),
             model=thread.get('model'),status=thread.get('status'),goal=thread.get('goal'),
             requests=[{}] if thread.get('requests') else [],turns=[{k:latest[k] for k in
                 ('id','status','error','startedAt','turnStartedAtMs') if k in latest}]))
@@ -77,7 +78,8 @@ class Watchdog:
                 thread = await self.client.read_thread(thread_id)
                 if not self.can_act():
                     return
-                if getattr(self.client, 'observation_only', False):
+                sid = thread.get('orca_session')
+                if getattr(self.client, 'observation_only', False) and not sid:
                     latest = (thread.get('turns') or [{}])[-1]
                     self.store.record_check(thread_id, source='app_server', runtime_status=state_name(thread.get('status')),
                         turn_id=latest.get('id'), turn_status=state_name(latest.get('status')), reason='observation_only')
@@ -87,7 +89,9 @@ class Watchdog:
                 failure = quota_failure(thread)
                 stale = stale_goal_failure(thread, self.store.thread_jobs(thread_id))
                 if stale: failure = None
-                goal_adoption = getattr(self.client,'goal_control',False) and goal_recovery_needed(thread,self.store.thread_jobs(thread_id))
+                if sid and thread.get('goal'):
+                    failure = None
+                goal_adoption = not sid and getattr(self.client,'goal_control',False) and goal_recovery_needed(thread,self.store.thread_jobs(thread_id))
                 if goal_adoption:
                     for legacy in self.store.thread_jobs(thread_id):
                         legacy_context=json.loads(legacy.get('context') or '{}')
@@ -97,7 +101,7 @@ class Watchdog:
                 elif getattr(self.client,'goal_control',False) and thread.get('goal'):
                     failure = None
                 latest = (thread.get('turns') or [{}])[-1]
-                self.store.record_check(thread_id, source='desktop', runtime_status=state_name(thread.get('status')),
+                self.store.record_check(thread_id, source='orca' if sid else 'desktop', runtime_status=state_name(thread.get('status')),
                     turn_id=latest.get('id'), turn_status=state_name(latest.get('status')),
                     goal_status=(thread.get('goal') or {}).get('status'),
                     reason='goal_recovery_adoption' if goal_adoption else ('stale_goal_episode' if stale else ('quota_interruption' if failure else 'no_new_quota_interruption')))
@@ -117,6 +121,8 @@ class Watchdog:
                         self.store.enqueue_goal(thread_id,turn_id,owner,goal_episode(thread),(thread.get('turns') or [{}])[-1].get('id'))
                     else:
                         self.store.enqueue(thread_id, turn_id, error["codexErrorInfo"], owner)
+                        if sid:
+                            self.store.merge_context_once(thread_id, turn_id, 'orca_session', sid)
                     if goal_adoption:
                         self.store.merge_context_once(thread_id,turn_id,'recovery_kind','goal_resume')
                         self.store.merge_context_once(thread_id,turn_id,'expected_turn_id',(thread.get('turns') or [{}])[-1].get('id'))
@@ -229,9 +235,16 @@ class Watchdog:
             if not self.can_act():
                 return
             tid, failed = job["thread_id"], job["failed_turn_id"]
+            sid = getattr(self.client, 'orca_targets', {}).get(tid)
+            bound = json.loads(job.get('context') or '{}').get('orca_session')
+            if sid != bound or (not sid and getattr(self.client, 'observation_only', False)):
+                continue
             # Removing a watched thread / disabling all-thread mode must
             # also deactivate already queued recoveries.
-            explicit = {w["thread_id"] for w in self.store.watched()}
+            watches = self.store.watched()
+            if sid and not any(w['thread_id'] == tid and w.get('orca_session') == sid for w in watches):
+                continue
+            explicit = {w["thread_id"] for w in watches}
             auto = self._recent_auto_ids if self.store.setting("watch_all", False) else set()
             if tid not in explicit | auto:
                 continue
@@ -277,6 +290,8 @@ class Watchdog:
                     self.store.update(tid, failed, 'waiting', retry_at=now+self.interval, detail=reason)
                     continue
                 thread = await self.client.read_thread(tid)
+                if sid and (thread.get('orca_session') != sid or thread.get('goal') or not quota_failure(thread)):
+                    continue
                 if policy['goal_only'] and not thread.get('goal'):
                     self.store.update(tid, failed, 'superseded', detail='Goal-only selection no longer matches')
                     continue
@@ -292,6 +307,10 @@ class Watchdog:
                     log.info("DRY RUN would resume %s", tid)
                     self.store.update(tid, failed, "waiting", retry_at=now, detail="Dry run: no message sent")
                     continue
+                if sid and not await orca.ready(self.client, sid, tid, failed):
+                    self.store.update(tid, failed, 'waiting', retry_at=now+self.interval,
+                                      detail='Waiting for idle Orca chat')
+                    continue
                 if not self.can_act():
                     return
                 if not self.store.reserve(tid, failed, allow_early=recheck_waiting):
@@ -299,7 +318,11 @@ class Watchdog:
                 # Durable reservation happens *before* network I/O. If a
                 # timeout occurs we can't prove whether a turn was created.
                 self.store.merge_context_once(tid, failed, 'action_kind', 'goal_resume' if goal_action else 'message')
-                if goal_action:
+                if sid:
+                    result = await orca.send(sid, tid, self.can_act)
+                    if result['turn']['id'] == failed:
+                        raise ProtocolError('Orca turn did not advance')
+                elif goal_action:
                     result = await self.client.resume_goal(tid, expected_turn_id=expected_turn_id(job), expected_goal=thread['goal'])
                     if result.get('goal_confirmed') is not True:
                         raise ProtocolError('Goal execution was not confirmed after accessibility action')
@@ -328,7 +351,7 @@ class Watchdog:
                 log.exception("Resume requires human review for thread %s", tid)
 
     async def enforce_budgets(self, read_limits=None):
-        selected = [w for w in self.store.watched() if self.store.policy(w['thread_id'])['mode'] == 'reserve'
+        selected = [w for w in self.store.watched() if not w.get('orca_session') and self.store.policy(w['thread_id'])['mode'] == 'reserve'
                     and (self.check_ids is None or w['thread_id'] in self.check_ids)
                     and (self.check_ids is None or not self.store.check(w['thread_id']) or
                          self.store.check(w['thread_id']).get('turn_status')=='inProgress')]
@@ -398,15 +421,8 @@ class Watchdog:
 
     async def once(self, *, refresh_limits=False):
         self.last_quota_error = None
-        if getattr(self.client, 'observation_only', False):
-            # Persisted history is not the live owner. Never enqueue, reconcile or execute jobs here.
-            try:
-                await self.observe_limits()
-            except Exception as exc:
-                self.last_quota_error = str(exc)
-            if self.can_act():
-                await self.scan()
-            return
+        observing = getattr(self.client, 'observation_only', False)
+        refresh_limits = refresh_limits or observing
         snapshot = None
         quota_error = None
 
@@ -427,11 +443,12 @@ class Watchdog:
         await self.scan(read_limits)
         if not self.can_act():
             return
-        attempted_pause = await self.enforce_budgets(read_limits)
+        attempted_pause = False if observing else await self.enforce_budgets(read_limits)
         if not self.can_act():
             return
-        await self.process_queue(recheck_waiting=self.recheck_waiting,
-                                 read_limits=None if attempted_pause else read_limits)
+        if not observing or getattr(self.client, 'orca_targets', {}):
+            await self.process_queue(recheck_waiting=self.recheck_waiting,
+                                     read_limits=None if attempted_pause else read_limits)
         if refresh_limits and snapshot is None and quota_error is None and self.can_act():
             # Even sessions without queued recoveries or active budgets need a fresh reading.
             try:

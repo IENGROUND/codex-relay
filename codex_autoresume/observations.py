@@ -36,6 +36,10 @@ def describe(thread, policy, jobs, *, limits=None, monitoring=False, selected=Fa
         result.update(reason_code=code,reason=message)
         if status: result['relay_status']=status
         return result
+    if thread.get('orca_session'):
+        result.update(source='orca', goal_control=False, goal_pause_control=False)
+        if goal:
+            return explain('manual_goal', 'Orca Goal requires manual control', 'manual_goal')
     if thread.get('observation_only'):
         result.update(source='app_server', goal_status='unknown')
         return explain('observation_only', 'Desktop controls unavailable',

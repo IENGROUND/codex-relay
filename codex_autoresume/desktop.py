@@ -233,6 +233,7 @@ class DesktopClient:
 
     def __init__(self, binary='codex', socket_path=None, *, allow_observation=False):
         self.allow_observation = allow_observation
+        self.orca_targets = {}
         self.observation_only = False
         from .protocol import AppServer
         self.api = AppServer(binary)
@@ -278,10 +279,14 @@ class DesktopClient:
     async def limits(self): return await self.api.limits()
     async def list_threads(self, **kwargs): return await self.api.list_threads(**kwargs)
     async def read_thread(self, tid):
-        if self.observation_only:
+        sid = self.orca_targets.get(tid)
+        if self.observation_only or sid:
             thread = await self.api.read_thread(tid)
             if thread.get('id') != tid:
                 raise ProtocolError('Thread identity mismatch')
+            if sid:
+                goal = (await self.api.request('thread/goal/get', {'threadId': tid}))['goal']
+                return dict(thread, orca_session=sid, goal=goal)
             return dict(thread, observation_only=True)
         return await self.bridge.read_thread(tid)
 

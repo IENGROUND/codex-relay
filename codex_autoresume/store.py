@@ -40,6 +40,8 @@ class Store:
             self.db.execute("ALTER TABLE jobs ADD COLUMN context TEXT")
 
         columns = {r[1] for r in self.db.execute("PRAGMA table_info(watched)")}
+        if 'orca_session' not in columns:
+            self.db.execute("ALTER TABLE watched ADD COLUMN orca_session TEXT")
         if 'cwd' not in columns:
             self.db.execute("ALTER TABLE watched ADD COLUMN cwd TEXT")
 
@@ -72,6 +74,9 @@ class Store:
             VALUES (?,?,?,?,?) ON CONFLICT(thread_id) DO UPDATE SET
             account_id=excluded.account_id,label=excluded.label,cwd=COALESCE(excluded.cwd,watched.cwd)""",
             (thread_id, account_id, label, time.time(), cwd or None))
+
+    def allow_orca(self, tid, sid):
+        self.db.execute("UPDATE watched SET orca_session=? WHERE thread_id=?", (sid, tid))
 
     def remember_watch_path(self, thread_id, cwd):
         if cwd:

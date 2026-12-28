@@ -14,7 +14,7 @@ import sys
 import time
 import logging
 from logging.handlers import RotatingFileHandler
-from . import __version__
+from . import __version__, orca
 from .polling import polling_settings, schedule_plan
 from .reset_timeline import POLL_SECONDS, advance_cursor, fetch_timeline, finish_probe, pending_probe
 
@@ -25,6 +25,88 @@ from .rules import state_name
 from .store import Store
 from .lease import MonitorLease
 from .observations import describe, event_message
+
+
+def project_path(cwd):
+    """Group linked Git worktrees by the main checkout without changing session paths."""
+    if not cwd:
+        return ''
+    try:
+        path = Path(cwd).expanduser()
+        if not path.is_absolute():
+            return cwd
+        for root in (path, *path.parents):
+            marker = root / '.git'
+            if not marker.exists():
+                continue
+            if not marker.is_file():
+                return cwd
+            prefix, _, target = marker.read_text().rstrip('\r\n').partition('gitdir: ')
+            if prefix or not target:
+                return cwd
+            admin = (root / target).resolve(strict=True)
+            if admin.parent.name != 'worktrees':
+                return cwd
+            common = (admin / (admin / 'commondir').read_text().rstrip('\r\n')).resolve(strict=True)
+            if common.name != '.git' or common != admin.parent.parent:
+                return cwd
+            backlink = (admin / 'gitdir').read_text().rstrip('\r\n')
+            if (admin / backlink).samefile(marker):
+                return str(common.parent)
+            return cwd
+    except (OSError, RuntimeError, ValueError):
+        return cwd
+    return cwd
+
+
+def session_projects(rows, origins):
+    by_path = {}
+    for row in rows:
+        urls = by_path.setdefault(row['cwd'], set())
+        origin = origins.get(row['id'])
+        if origin:
+            urls.add(origin.rstrip('/').removesuffix('.git'))
+    projects = {cwd: project_path(cwd) for cwd in by_path}
+    workspace = Path.home() / 'orca' / 'workspaces'
+    roots = {}
+    missing = {}
+    siblings = {}
+    for cwd, project in projects.items():
+        if not project:
+            continue
+        path = Path(project).expanduser() if project.startswith('~/') else Path(project)
+        if path.is_relative_to(workspace):
+            parts = path.relative_to(workspace).parts
+            if len(parts) >= 2 and not (workspace / parts[0] / parts[1]).exists():
+                missing[cwd] = parts[0]
+        elif path.is_absolute() and (path / '.git').is_dir():
+            roots.setdefault(path.name, {}).setdefault(str(path), set()).update(by_path[cwd])
+        elif path.is_absolute() and by_path[cwd] and not path.exists():
+            siblings[cwd] = path
+
+    # Only infer deleted sibling checkouts when the parent, name and recorded remote agree.
+    for cwd, path in siblings.items():
+        matches = [root for name, candidates in roots.items() if path.name.startswith(name + '-')
+                   for root, urls in candidates.items() if Path(root).parent == path.parent and urls & by_path[cwd]]
+        if len(matches) == 1:
+            projects[cwd] = matches[0]
+
+    # Removed Orca worktrees retain their workspace path and Git origin in Codex history.
+    for cwd, name in missing.items():
+        candidates = roots.get(name, {})
+        known = by_path[cwd]
+        matches = [root for root, urls in candidates.items() if not known or not urls or known & urls]
+        if len(matches) == 1:
+            projects[cwd] = matches[0]
+        elif not candidates:
+            projects[cwd] = str(workspace / name)
+    return projects
+
+
+def unavailable_count(rows):
+    return sum(1 for row in rows if row['selected'] and
+               (row['status'] == 'unavailable' or
+                (row['status'] == 'notLoaded' and not row.get('orca_available'))))
 
 
 def friendly_error(exc):
@@ -51,6 +133,7 @@ class RelayService:
         self.store = Store(self.db_path)
         self.lease = MonitorLease(self.db_path)
         self.client = client or DesktopClient(os.getenv('CODEX_BINARY', 'codex'), allow_observation=True)
+        self.orca_enabled = client is None
         self.lock = asyncio.Lock()
         self.monitoring = False
         self.monitor_task = None
@@ -79,6 +162,9 @@ class RelayService:
         return getattr(self.client, 'observation_only', False)
 
     async def connect(self):
+        if self.orca_enabled:
+            self.client.orca_targets = {w['thread_id']: w['orca_session'] for w in self.store.watched()
+                                        if w['orca_session']}
         api_ready = not hasattr(self.client, 'proc') or bool(self.client.proc and self.client.proc.returncode is None)
         if not (getattr(self.client,'connected',False) and api_ready):
             await self.client.close()
@@ -130,7 +216,7 @@ class RelayService:
             quotas=limits,quota_checked_at=max(self._quota_observed_at or 0,self.watcher.last_limits_at or 0) or None,
             polling=polling_settings(self.store.setting('polling',{})),schedule=self.schedule,
             goal_control=getattr(self.client,'goal_capability',value.get('goal_control',{})),
-            watched_count=len(watched),unavailable_count=sum(r.get('selected') and r.get('status') in {'unavailable','notLoaded'} for r in value.get('threads',[])),
+            watched_count=len(watched),unavailable_count=unavailable_count(value['threads']),
             waiting_count=sum(j['status']=='waiting' for j in jobs),attention_count=sum(j['status']=='needs_attention' for j in jobs),
             events=[dict(e,message=event_message(e)+(' · '+names.get(e['thread_id'],e['thread_id'][:8]) if e['thread_id']!='-' else '')) for e in self.store.events(30)])
         return value
@@ -195,7 +281,15 @@ class RelayService:
             if row['selected'] and 'observation' not in row:
                 row['observation'] = dict(turn_status='unknown',goal_status='unknown',relay_status='unavailable',
                     reason=row.get('live_error') or '当前无法读取会话，尚未确认状态。',checked_at=self.store.check(row['id']).get('checked_at'))
+        sessions = await orca.available() if self.orca_enabled and connected else {}
+        origins = {t['id']: (t.get('gitInfo') or {}).get('originUrl') for t in threads}
+        projects = await asyncio.to_thread(session_projects, result, origins)
         for row in result:
+            row['project_path'] = projects[row['cwd']]
+            tid = row['id']
+            grant = watched.get(tid, {}).get('orca_session')
+            row['orca_enabled'] = bool(grant)
+            row['orca_available'] = tid in sessions and (not grant or sessions[tid] == grant)
             if row.get('observation'):row['observation']=self.add_schedule(row['observation'],row['id'])
         names={r['id']:r['name'] for r in result}
         events=[{**e,'message':event_message(e) + (' · '+names.get(e['thread_id'],e['thread_id'][:8]) if e['thread_id']!='-' else ''),
@@ -205,7 +299,7 @@ class RelayService:
             'goal_control':getattr(self.client,'goal_capability',{'supported':False,'enabled':False,'trusted':False,'reason':'当前运行环境未连接辅助功能控制器。'}), 'watched_count':len(watched),
             'waiting_count':sum(j['status']=='waiting' and j['thread_id'] in watched for j in jobs),
             'attention_count':sum(j['status']=='needs_attention' and j['thread_id'] in watched for j in jobs),
-            'unavailable_count':sum(r['selected'] and r['status'] in {'unavailable','notLoaded'} for r in result),
+            'unavailable_count':unavailable_count(result),
             'last_cycle':self.last_cycle, 'updated_at':time.time(), 'events':events,
             'polling':polling_settings(self.store.setting('polling',{})), 'next_check_at':self.next_check_at,'cached':False,
             'schedule':self.schedule,'quota_checked_at':self._quota_observed_at}
@@ -236,7 +330,21 @@ class RelayService:
                     self.force_monitor_check=True
                     self.wake.set()
                 return await self.state(force=force)
-            if action == 'polling':
+            if action == 'orca_permission':
+                tid = params['thread_id']
+                watch = next((w for w in self.store.watched() if w['thread_id'] == tid), None)
+                if not self.orca_enabled or not watch:
+                    raise ValueError('Select this session for monitoring first')
+                sid = None
+                if params.get('enabled') is True:
+                    sid = (await orca.available()).get(tid)
+                    if not sid:
+                        raise ValueError('Orca IPC unavailable')
+                    await self.connect()
+                    if (await self.client.limits()).get('accountId') != watch['account_id']:
+                        raise ValueError('Orca account changed')
+                self.store.allow_orca(tid, sid)
+            elif action == 'polling':
                 settings=polling_settings(params)
                 self.store.set_setting('polling',settings)
                 self.store.event('-','polling','Polling intervals updated')

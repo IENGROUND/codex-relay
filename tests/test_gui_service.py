@@ -1,7 +1,7 @@
 import asyncio
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 from codex_autoresume.desktop import DesktopClient
 import tempfile
 import unittest
@@ -109,6 +109,65 @@ class GUIServiceTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state['unavailable_count'],1)
         self.assertEqual(state['threads'][0]['status'],'unavailable')
         self.assertIn('Codex',state['threads'][0]['live_error'])
+
+    async def test_removed_orca_worktrees_use_project_and_origin(self):
+        home = Path(self.temp.name).resolve()
+        workspace = home / 'orca' / 'workspaces'
+        main = home / 'src' / 'console'
+        other = home / 'other' / 'console'
+        for repo in (main, other):
+            (repo / '.git').mkdir(parents=True)
+        removed = workspace / 'console' / 'feature-review'
+        self.client.list_threads = AsyncMock(return_value=[
+            {'id':'review', 'cwd':str(removed), 'gitInfo':{'originUrl':'https://example.com/team/console'}},
+            {'id':'main', 'cwd':str(main), 'gitInfo':{'originUrl':'https://example.com/team/console.git'}},
+            {'id':'other', 'cwd':str(other), 'gitInfo':{'originUrl':'https://example.com/other/console'}},
+            {'id':'sibling', 'cwd':str(main.parent / 'console-review'), 'gitInfo':{'originUrl':'https://example.com/team/console'}},
+            {'id':'unrelated', 'cwd':str(main.parent / 'console-old'), 'gitInfo':{'originUrl':'https://example.com/other/console'}},
+            {'id':'ambiguous', 'cwd':str(workspace / 'console' / 'unknown')},
+            {'id':'article', 'cwd':str(workspace / 'skin' / 'article' / 'src')},
+            {'id':'grid', 'cwd':str(workspace / 'skin' / 'grid')},
+        ])
+        with patch.object(Path, 'home', return_value=home):
+            state = await self.service.dispatch('state', {})
+        rows = {row['id']: row for row in state['threads']}
+        self.assertEqual(rows['review']['project_path'], str(main))
+        self.assertEqual(rows['review']['cwd'], str(removed))
+        self.assertEqual(rows['sibling']['project_path'], str(main))
+        self.assertEqual(rows['unrelated']['project_path'], rows['unrelated']['cwd'])
+        self.assertEqual(rows['ambiguous']['project_path'], rows['ambiguous']['cwd'])
+        self.assertEqual(rows['article']['project_path'], str(workspace / 'skin'))
+        self.assertEqual(rows['grid']['project_path'], rows['article']['project_path'])
+
+    async def test_linked_worktree_group_preserves_session_path_and_cached_group(self):
+        base = Path(self.temp.name).resolve()
+        main = base / 'main project'
+        worktree = base / 'trees' / 'topic'
+        nested = worktree / 'src'
+        nested.mkdir(parents=True)
+        admin = main / '.git' / 'worktrees' / 'topic'
+        admin.mkdir(parents=True)
+        (admin / 'commondir').write_text('../..\n')
+        (admin / 'gitdir').write_text(f'{worktree}/.git\n')
+        (worktree / '.git').write_text(f'gitdir: {admin}\n')
+        self.client.list_threads = AsyncMock(return_value=[
+            {'id':'main', 'cwd':str(main)}, {'id':'topic', 'cwd':str(worktree)},
+            {'id':'other', 'cwd':str(base / 'other' / 'main project')},
+            {'id':'unknown'},
+        ])
+        self.service.store.watch('s1', 'acct-A', cwd=str(nested))
+        for force in (True, False):
+            state = await self.service.dispatch('state', {'force': force})
+            rows = {row['id']: row for row in state['threads']}
+            for tid in ('main', 'topic', 's1'):
+                self.assertEqual(rows[tid]['project_path'], str(main))
+            self.assertEqual(rows['s1']['cwd'], str(nested))
+            self.assertEqual(rows['other']['project_path'], rows['other']['cwd'])
+            self.assertEqual(rows['unknown']['project_path'], '')
+
+        (admin / 'gitdir').write_text('missing')
+        state = await self.service.dispatch('state', {})
+        self.assertEqual(state['threads'][1]['project_path'], str(worktree))
 
     async def test_saved_project_path_survives_missing_session_and_reconnect(self):
         self.client.thread['cwd'] = '/work/original'
