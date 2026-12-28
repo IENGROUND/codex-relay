@@ -284,7 +284,15 @@ enum RelayLanguage {
             "Additional quota": "Additional quota",
             "No additional window reported": "No additional window reported",
             "Quota and session history": "Quota and session history",
-            "Select sessions to observe": "Select sessions to observe"
+            "Select sessions to observe": "Select sessions to observe",
+            "所有会话": "All sessions",
+            "项目": "Projects",
+            "未分组": "Unassigned",
+            "账号额度": "Account usage",
+            "会话详情": "Session details",
+            "监控策略": "Monitoring policy",
+            "搜索名称或路径": "Search by name or path",
+            "仅显示已监控会话": "Watched only"
         ],
         "ko": [
             "续航接力 · 让任务在额度恢复后继续": "한도가 회복되면 작업을 이어갑니다",
@@ -572,7 +580,15 @@ enum RelayLanguage {
             "Additional quota": "추가 한도",
             "No additional window reported": "이 계정에서 제공하는 추가 한도가 없습니다.",
             "Quota and session history": "계정 한도와 세션 기록을 확인합니다",
-            "Select sessions to observe": "상태를 확인할 세션을 선택하세요"
+            "Select sessions to observe": "상태를 확인할 세션을 선택하세요",
+            "所有会话": "모든 세션",
+            "项目": "프로젝트",
+            "未分组": "미분류",
+            "账号额度": "계정 한도",
+            "会话详情": "세션 상세",
+            "监控策略": "감시 정책",
+            "搜索名称或路径": "이름 또는 경로 검색",
+            "仅显示已监控会话": "감시 중인 세션만"
         ]
     ]
     static var catalog:[String:String] { catalogs[current]! }

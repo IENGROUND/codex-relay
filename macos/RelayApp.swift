@@ -1,9 +1,34 @@
 import Cocoa
 
-let accent = NSColor(calibratedRed: 0.35, green: 0.32, blue: 0.84, alpha: 1)
+let accent = NSColor(calibratedRed: 0.02, green: 0.43, blue: 0.40, alpha: 1)
 let ink = NSColor(calibratedWhite: 0.12, alpha: 1)
-let muted = NSColor(calibratedWhite: 0.47, alpha: 1)
+let muted = NSColor(calibratedWhite: 0.38, alpha: 1)
 let lineColor = NSColor(calibratedWhite: 0.90, alpha: 1)
+
+let navy = NSColor(calibratedRed:0.075,green:0.125,blue:0.175,alpha:1)
+let highlight = NSColor(calibratedRed:0.14,green:0.27,blue:0.32,alpha:1)
+let sideText = NSColor(calibratedRed:0.72,green:0.78,blue:0.83,alpha:1)
+let mint = NSColor(calibratedRed:0.38,green:0.90,blue:0.76,alpha:1)
+
+final class ProjectList: NSView {
+    override var isFlipped: Bool { true }
+}
+
+final class SessionRow: NSTableRowView {
+    override func drawSelection(in dirtyRect:NSRect) {
+        NSColor(calibratedRed:0.88,green:0.95,blue:0.94,alpha:1).setFill()
+        NSBezierPath(roundedRect:bounds,xRadius:8,yRadius:8).fill()
+    }
+}
+
+private struct PolicyDraft {
+    let goalOnly: NSControl.StateValue
+    let strategy: Int
+    let window: Int
+    let recovery: Int
+    let pause: String
+    let resume: String
+}
 
 func label(_ text: String, _ size: CGFloat = 13, _ weight: NSFont.Weight = .regular, _ color: NSColor = ink) -> NSTextField {
     let v = NSTextField(labelWithString: text)
@@ -39,9 +64,9 @@ func scheduleModeText(_ mode:String) -> String {
 final class QuotaBar: NSView {
     var doubleValue: Double = 0 { didSet { needsDisplay = true; setAccessibilityLabel(L("已使用 \(Int(doubleValue))%")) } }
     override func draw(_ dirtyRect:NSRect) {
-        NSColor(calibratedWhite:0.90,alpha:1).setFill()
+        highlight.setFill()
         NSBezierPath(roundedRect:bounds,xRadius:4,yRadius:4).fill()
-        accent.setFill()
+        mint.setFill()
         let amount = bounds.width * CGFloat(max(0,min(100,doubleValue))/100)
         if amount > 0 { NSBezierPath(roundedRect:NSRect(x:0,y:0,width:amount,height:bounds.height),xRadius:4,yRadius:4).fill() }
     }
@@ -154,10 +179,14 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
     var root: NSView!
     var statusItem: NSStatusItem!
     var menu: NSMenu!
-    var sessionTip: NSTextField!
     var menuStatus: NSMenuItem!, menuQuota: NSMenuItem!, menuToggle: NSMenuItem!
     var connection: NSTextField!, subtitle: NSTextField!, footer: NSTextField!
     var monitorButton: NSButton!, refreshButton: NSButton!, goalControlButton: NSButton!
+    let projectList = ProjectList()
+    var selectedProject: String?
+    var projectEntries: [(String,String)] = []
+    var listTitle: NSTextField!
+    var allButton: NSButton!, watchedOnly: NSButton!
     var search: NSSearchField!, table: NSTableView!
     var quotaTitle: [NSTextField] = [], quotaValue: [NSTextField] = [], quotaReset: [NSTextField] = [], quotaBars: [QuotaBar] = []
     var inspectorTitle: NSTextField!, inspectorMeta: NSTextField!, detailStatus: NSTextField!
@@ -171,6 +200,7 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
     var allThreads: [[String:Any]] = [], visibleThreads: [[String:Any]] = []
     var currentID: String?, state: [String:Any] = [:]
     var monitoring = false, connected = false, busy = false, dirty = false
+    private var policyDrafts: [String:PolicyDraft] = [:]
     var applyingCachedState = false
     var currentGoalStatus = "unknown", currentGoalControl: Bool?, currentGoalPauseControl: Bool?
     var timer: Timer?
@@ -297,92 +327,184 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
         alert.beginSheetModal(for:window,completionHandler:nil)
     }
     func buildWindow() {
-        window = NSWindow(contentRect:NSRect(x:0,y:0,width:1080,height:900), styleMask:[.titled,.closable,.miniaturizable], backing:.buffered, defer:false)
-        window.title = "Codex Relay"; window.center(); window.isReleasedWhenClosed = false
+        let bounds = NSRect(x:0,y:0,width:1160,height:790)
+        window = NSWindow(contentRect:bounds, styleMask:[.titled,.closable,.miniaturizable], backing:.buffered, defer:false)
+        window.title = "Codex Relay"
+        window.isReleasedWhenClosed = false
         window.appearance = NSAppearance(named:.aqua)
-        root = box(.white); window.contentView = root
-        let brand = box(accent, radius:11); brand.frame = NSRect(x:28,y:675,width:44,height:44); root.addSubview(brand)
-        let mark = label("↻",31,.medium,.white); mark.alignment = .center; mark.frame = NSRect(x:0,y:3,width:44,height:39); brand.addSubview(mark)
-        let title = label("Codex Relay",26,.semibold); title.frame = NSRect(x:85,y:690,width:300,height:34); root.addSubview(title)
-        subtitle = label(L("续航接力 · 让任务在额度恢复后继续"),12,.regular,muted); subtitle.frame = NSRect(x:86,y:670,width:400,height:20); root.addSubview(subtitle)
-        connection = label(L("● 正在连接 Codex…"),12,.medium,muted); connection.frame = NSRect(x:650,y:701,width:200,height:20); root.addSubview(connection)
-        monitorButton = button(L("开始监控所选会话"),self,#selector(toggleMonitor)); monitorButton.frame = NSRect(x:855,y:683,width:197,height:34); root.addSubview(monitorButton)
-        goalControlButton = button(L("Goal 控制…"),self,#selector(configureGoalControl)); goalControlButton.frame = NSRect(x:650,y:671,width:197,height:28); root.addSubview(goalControlButton)
-        let separator = box(lineColor); separator.frame = NSRect(x:28,y:651,width:1024,height:1); root.addSubview(separator)
-        makeQuota(L("五小时额度"),x:28,index:0); makeQuota(L("每周额度"),x:550,index:1)
-        let listTitle = label(L("会话"),19,.semibold); listTitle.frame = NSRect(x:28,y:486,width:200,height:28); root.addSubview(listTitle)
-        sessionTip = label(L("勾选需要自动续接的会话"),12,.regular,muted); sessionTip.frame = NSRect(x:28,y:465,width:400,height:20); root.addSubview(sessionTip)
-        search = NSSearchField(frame:NSRect(x:330,y:478,width:200,height:29)); search.placeholderString = L("搜索会话名称"); search.delegate = self; root.addSubview(search)
-        refreshButton = button(L("刷新"),self,#selector(refresh)); refreshButton.frame = NSRect(x:540,y:477,width:78,height:30); root.addSubview(refreshButton)
-        let scroll = NSScrollView(frame:NSRect(x:28,y:205,width:590,height:250)); scroll.hasVerticalScroller = true; scroll.borderType = .noBorder
-        table = NSTableView(); table.headerView = nil; table.rowHeight = 61; table.intercellSpacing = NSSize(width:0,height:3)
-        table.backgroundColor = .white; table.selectionHighlightStyle = .regular; table.delegate = self; table.dataSource = self
-        let check = NSTableColumn(identifier:NSUserInterfaceItemIdentifier("check")); check.width = 34; table.addTableColumn(check)
-        let name = NSTableColumn(identifier:NSUserInterfaceItemIdentifier("name")); name.width = 423; table.addTableColumn(name)
-        let status = NSTableColumn(identifier:NSUserInterfaceItemIdentifier("status")); status.width = 112; table.addTableColumn(status)
-        scroll.documentView = table; root.addSubview(scroll)
-        emptyLabel = label(L("打开 Codex 后点击刷新，即可选择会话。"),13,.regular,muted); emptyLabel.alignment = .center; emptyLabel.frame = NSRect(x:40,y:310,width:560,height:40); root.addSubview(emptyLabel)
-        let divider = box(lineColor); divider.frame = NSRect(x:640,y:93,width:1,height:421); root.addSubview(divider)
-        buildInspector()
-        let logLabel = label(L("最近操作"),13,.semibold); logLabel.frame = NSRect(x:28,y:170,width:250,height:22); root.addSubview(logLabel)
-        let logScroll = NSScrollView(frame:NSRect(x:28,y:87,width:590,height:78)); logScroll.hasVerticalScroller = true
-        eventText = NSTextView(frame:NSRect(x:0,y:0,width:575,height:78)); eventText.isEditable = false; eventText.isSelectable = true; eventText.font = .systemFont(ofSize:11); eventText.textColor = muted; eventText.textContainerInset = NSSize(width:0,height:3); eventText.backgroundColor = .white
-        logScroll.documentView = eventText; root.addSubview(logScroll)
-        for view in root.subviews { view.frame.origin.y += 140 }
-        let bottom = box(NSColor(calibratedWhite:0.97,alpha:1)); bottom.frame = NSRect(x:0,y:0,width:1080,height:62); root.addSubview(bottom)
-        footer = label(L("正在读取会话与额度…"),12,.regular,muted); footer.frame = NSRect(x:28,y:20,width:920,height:22); bottom.addSubview(footer)
-        let version = label("v0.7.0",11,.medium,muted); version.frame = NSRect(x:1000,y:22,width:55,height:18); bottom.addSubview(version)
-        // Keep every setting reachable on smaller displays instead of clipping the enlarged inspector.
-        if let screen = window.screen ?? NSScreen.main {
-            let available = max(560, min(900, screen.visibleFrame.height - 60))
-            if available < 900 {
-                let scroll = NSScrollView(frame:NSRect(x:0,y:0,width:1080,height:available))
-                scroll.hasVerticalScroller = true; scroll.borderType = .noBorder
-                root.frame = NSRect(x:0,y:0,width:1080,height:900)
-                window.contentView = scroll; scroll.documentView = root
-                window.setContentSize(NSSize(width:1080,height:available))
-                scroll.contentView.scroll(to:NSPoint(x:0,y:900-available)); scroll.reflectScrolledClipView(scroll.contentView)
-                window.center()
-            }
+        root = box(.white)
+        root.frame = bounds
+        let screen = window.screen ?? NSScreen.main
+        let size = NSSize(width:min(bounds.width, screen?.visibleFrame.width ?? bounds.width),
+                          height:min(bounds.height, (screen?.visibleFrame.height ?? 850) - 60))
+        let canvas = NSScrollView(frame:NSRect(origin:.zero,size:size))
+        canvas.hasVerticalScroller = size.height < bounds.height
+        canvas.hasHorizontalScroller = size.width < bounds.width
+        canvas.documentView = root
+        window.contentView = canvas
+        window.setContentSize(size)
+        canvas.contentView.scroll(to:NSPoint(x:0,y:bounds.height-size.height))
+        window.center()
+
+        let sidebar = box(navy)
+        sidebar.frame = NSRect(x:0,y:0,width:254,height:790)
+        root.addSubview(sidebar)
+        let mark = label("↻",31,.medium,mint)
+        mark.frame = NSRect(x:20,y:730,width:40,height:42)
+        sidebar.addSubview(mark)
+        let title = label("Codex Relay",20,.semibold,.white)
+        title.frame = NSRect(x:60,y:737,width:180,height:29)
+        sidebar.addSubview(title)
+        connection = label("",12,.medium,sideText)
+        connection.frame = NSRect(x:23,y:707,width:215,height:20)
+        sidebar.addSubview(connection)
+        allButton = navigationButton(L("所有会话"), path:nil)
+        allButton.frame = NSRect(x:12,y:644,width:230,height:40)
+        sidebar.addSubview(allButton)
+        let projects = label(L("项目").uppercased(),11,.semibold,sideText)
+        projects.frame = NSRect(x:23,y:602,width:200,height:20)
+        sidebar.addSubview(projects)
+        let folders = NSScrollView(frame:NSRect(x:12,y:272,width:230,height:324))
+        folders.hasVerticalScroller = true
+        folders.drawsBackground = false
+        folders.documentView = projectList
+        sidebar.addSubview(folders)
+        let usage = label(L("账号额度").uppercased(),11,.semibold,sideText)
+        usage.frame = NSRect(x:23,y:230,width:210,height:20)
+        sidebar.addSubview(usage)
+        makeQuota(L("五小时额度"), y:148, in:sidebar)
+        makeQuota(L("每周额度"), y:61, in:sidebar)
+        goalControlButton = button(L("Goal 控制…"),self,#selector(configureGoalControl))
+        goalControlButton.frame = NSRect(x:14,y:14,width:226,height:32)
+        goalControlButton.isBordered = false
+        goalControlButton.wantsLayer = true
+        goalControlButton.layer?.backgroundColor = highlight.cgColor
+        goalControlButton.layer?.cornerRadius = 7
+        goalControlButton.contentTintColor = .white
+        sidebar.addSubview(goalControlButton)
+
+        listTitle = label("",23,.semibold)
+        listTitle.frame = NSRect(x:280,y:735,width:440,height:34)
+        root.addSubview(listTitle)
+        subtitle = label("",12,.regular,muted)
+        subtitle.frame = NSRect(x:281,y:711,width:439,height:21)
+        subtitle.lineBreakMode = .byTruncatingMiddle
+        root.addSubview(subtitle)
+        search = NSSearchField(frame:NSRect(x:280,y:663,width:222,height:29))
+        search.placeholderString = L("搜索名称或路径")
+        search.delegate = self
+        root.addSubview(search)
+        watchedOnly = NSButton(checkboxWithTitle:L("仅显示已监控会话"), target:self, action:#selector(changeFilter))
+        watchedOnly.frame = NSRect(x:513,y:662,width:123,height:30)
+        root.addSubview(watchedOnly)
+        refreshButton = button(L("刷新"),self,#selector(refresh))
+        refreshButton.frame = NSRect(x:636,y:661,width:88,height:32)
+        root.addSubview(refreshButton)
+        let scroll = NSScrollView(frame:NSRect(x:270,y:226,width:465,height:418))
+        scroll.hasVerticalScroller = true
+        table = NSTableView()
+        table.headerView = nil
+        table.rowHeight = 62
+        table.intercellSpacing = NSSize(width:0,height:2)
+        table.delegate = self
+        table.dataSource = self
+        if #available(macOS 11.0, *) { table.style = .plain }
+        for (id,width) in [("check",34),("name",276),("status",135)] {
+            let column = NSTableColumn(identifier:NSUserInterfaceItemIdentifier(id))
+            column.width = CGFloat(width)
+            column.resizingMask = id == "name" ? .autoresizingMask : []
+            table.addTableColumn(column)
         }
+        scroll.documentView = table
+        root.addSubview(scroll)
+        emptyLabel = label("",13,.regular,muted)
+        emptyLabel.alignment = .center
+        emptyLabel.frame = NSRect(x:280,y:440,width:440,height:40)
+        root.addSubview(emptyLabel)
+        let rule = box(lineColor)
+        rule.frame = NSRect(x:280,y:218,width:440,height:1)
+        root.addSubview(rule)
+        let activity = label(L("最近操作"),15,.semibold)
+        activity.frame = NSRect(x:280,y:175,width:400,height:24)
+        root.addSubview(activity)
+        let logScroll = NSScrollView(frame:NSRect(x:280,y:65,width:440,height:101))
+        logScroll.hasVerticalScroller = true
+        eventText = NSTextView(frame:logScroll.bounds)
+        eventText.isEditable = false
+        eventText.font = .systemFont(ofSize:12)
+        eventText.textColor = muted
+        eventText.textContainer?.lineFragmentPadding = 0
+        logScroll.documentView = eventText
+        root.addSubview(logScroll)
+
+        let panel = box(NSColor(calibratedRed:0.956,green:0.968,blue:0.975,alpha:1))
+        panel.frame = NSRect(x:746,y:48,width:414,height:742)
+        root.addSubview(panel)
+        let heading = label(L("会话详情").uppercased(),11,.semibold,muted)
+        heading.frame = NSRect(x:768,y:741,width:175,height:20)
+        root.addSubview(heading)
+        monitorButton = button(L("开始监控所选会话"),self,#selector(toggleMonitor))
+        monitorButton.frame = NSRect(x:948,y:734,width:194,height:34)
+        monitorButton.bezelColor = accent
+        root.addSubview(monitorButton)
+        buildInspector()
+        let bottom = box(lineColor)
+        bottom.frame = NSRect(x:254,y:47,width:906,height:1)
+        root.addSubview(bottom)
+        footer = label(L("正在读取会话与额度…"),12,.regular,muted)
+        footer.frame = NSRect(x:280,y:12,width:857,height:21)
+        root.addSubview(footer)
     }
-    func makeQuota(_ text:String,x:CGFloat,index:Int) {
-        let surface = box(NSColor(calibratedWhite:0.975,alpha:1),radius:12); surface.frame = NSRect(x:x,y:534,width:502,height:94); root.addSubview(surface)
-        let t = label(text,13,.medium); t.frame = NSRect(x:18,y:61,width:230,height:19); surface.addSubview(t); quotaTitle.append(t)
-        let value = label("—",20,.semibold,accent); value.alignment = .right; value.frame = NSRect(x:285,y:50,width:197,height:33); surface.addSubview(value); quotaValue.append(value)
-        let bar = QuotaBar(frame:NSRect(x:18,y:35,width:464,height:8)); surface.addSubview(bar); quotaBars.append(bar)
-        let reset = label(L("刷新时间尚未读取"),11,.regular,muted); reset.frame = NSRect(x:18,y:9,width:464,height:18); surface.addSubview(reset); quotaReset.append(reset)
+
+    func makeQuota(_ text:String, y:CGFloat, in sidebar:NSView) {
+        let title = label(text,12,.medium,.white)
+        title.frame = NSRect(x:23,y:y+47,width:101,height:20)
+        sidebar.addSubview(title)
+        quotaTitle.append(title)
+        let value = label("—",12,.semibold,mint)
+        value.alignment = .right
+        value.frame = NSRect(x:125,y:y+47,width:110,height:20)
+        sidebar.addSubview(value)
+        quotaValue.append(value)
+        let bar = QuotaBar(frame:NSRect(x:23,y:y+32,width:208,height:6))
+        sidebar.addSubview(bar)
+        quotaBars.append(bar)
+        let reset = label(L("刷新时间尚未读取"),11,.regular,sideText)
+        reset.frame = NSRect(x:23,y:y+6,width:224,height:19)
+        sidebar.addSubview(reset)
+        quotaReset.append(reset)
     }
+
     func buildInspector() {
-        inspectorTitle = label(L("选择一个会话"),18,.semibold); inspectorTitle.frame = NSRect(x:665,y:478,width:380,height:28); root.addSubview(inspectorTitle)
-        inspectorMeta = label(L("在左侧查看详情并选择监控"),11,.regular,muted); inspectorMeta.frame = NSRect(x:665,y:451,width:380,height:22); root.addSubview(inspectorMeta)
-        detailStatus = label("",12,.medium,accent); detailStatus.frame = NSRect(x:665,y:423,width:380,height:23); root.addSubview(detailStatus)
-        goalStatus = label("",12,.medium); goalStatus.frame = NSRect(x:665,y:399,width:220,height:23); root.addSubview(goalStatus)
-        relayStatus = label("",12,.medium,accent); relayStatus.frame = NSRect(x:665,y:375,width:380,height:23); root.addSubview(relayStatus)
-        observationReason = label("",11,.regular,muted); observationReason.frame = NSRect(x:665,y:326,width:375,height:45); observationReason.maximumNumberOfLines = 3; observationReason.lineBreakMode = .byWordWrapping; root.addSubview(observationReason)
-        goalCapability = label(L("Goal 控制能力尚未确认"),10,.regular,muted); goalCapability.frame = NSRect(x:665,y:306,width:375,height:17); root.addSubview(goalCapability)
-        openCodexButton = button(L("在 Codex 中打开"),self,#selector(openInCodex)); openCodexButton.frame = NSRect(x:887,y:397,width:150,height:26); root.addSubview(openCodexButton)
-        evidenceButton = button(L("查看依据"),self,#selector(showEvidence)); evidenceButton.frame = NSRect(x:937,y:373,width:100,height:25); root.addSubview(evidenceButton)
-        relayStatus.frame.size.width = 265
-        let controlsStart = root.subviews.count
-        watchButton = NSButton(checkboxWithTitle:L("监控这个会话"),target:self,action:#selector(inspectorWatch)); watchButton.frame = NSRect(x:662,y:388,width:270,height:26); root.addSubview(watchButton)
-        goalOnly = NSButton(checkboxWithTitle:L("仅监控含 Goal 的会话"),target:self,action:#selector(policyChanged)); goalOnly.frame = NSRect(x:662,y:354,width:385,height:26); goalOnly.toolTip = L("仅筛选具有正式 Goal 的会话，不代表 Relay 可控制 Goal。当前 Goal 恢复须在 Codex 中手动操作。"); root.addSubview(goalOnly)
-        let separator = box(lineColor); separator.frame = NSRect(x:665,y:337,width:360,height:1); root.addSubview(separator)
-        strategyChoice = NSPopUpButton(frame:NSRect(x:665,y:299,width:356,height:28)); strategyChoice.addItems(withTitles:[L("额度耗尽后自动续接"), L("提前保留额度")]); strategyChoice.target = self; strategyChoice.action = #selector(policyChanged); root.addSubview(strategyChoice)
-        strategyHint = label("",11,.regular,muted); strategyHint.frame = NSRect(x:665,y:253,width:360,height:40); strategyHint.maximumNumberOfLines = 2; strategyHint.lineBreakMode = .byWordWrapping; root.addSubview(strategyHint)
-        windowChoice = NSPopUpButton(frame:NSRect(x:665,y:229,width:356,height:28)); windowChoice.addItems(withTitles:[L("五小时额度窗口"), L("每周额度窗口")]); windowChoice.target = self; windowChoice.action = #selector(policyChanged); root.addSubview(windowChoice); reserveViews.append(windowChoice)
-        let stopLabel = label(L("剩余额度 ≤ 此值时暂停"),12,.regular,muted); stopLabel.frame = NSRect(x:665,y:200,width:175,height:19); root.addSubview(stopLabel); reserveViews.append(stopLabel)
-        pauseField = NSTextField(string:"20"); pauseField.font = .systemFont(ofSize:17,weight:.medium); pauseField.delegate = self; pauseField.frame = NSRect(x:665,y:168,width:130,height:29); root.addSubview(pauseField); reserveViews.append(pauseField)
-        let percent = label("%",14,.medium,muted); percent.frame = NSRect(x:802,y:173,width:22,height:22); root.addSubview(percent); reserveViews.append(percent)
-        let continueLabel = label(L("何时自动继续"),12,.regular,muted); continueLabel.frame = NSRect(x:855,y:200,width:160,height:19); root.addSubview(continueLabel); reserveViews.append(continueLabel)
-        recoveryChoice = NSPopUpButton(frame:NSRect(x:850,y:168,width:175,height:29)); recoveryChoice.addItems(withTitles:[L("下一次额度刷新后"), L("剩余额度达到指定值")]); recoveryChoice.target = self; recoveryChoice.action = #selector(policyChanged); root.addSubview(recoveryChoice); reserveViews.append(recoveryChoice)
-        let resumeLabel = label(L("剩余额度 ≥"),11,.regular,muted); resumeLabel.frame = NSRect(x:855,y:141,width:90,height:19); root.addSubview(resumeLabel); resumeViews.append(resumeLabel)
-        resumeField = NSTextField(string:"50"); resumeField.font = .systemFont(ofSize:15,weight:.medium); resumeField.delegate = self; resumeField.frame = NSRect(x:943,y:137,width:58,height:26); root.addSubview(resumeField); resumeViews.append(resumeField)
-        let resumePercent = label("%",12,.medium,muted); resumePercent.frame = NSRect(x:1005,y:141,width:20,height:19); root.addSubview(resumePercent); resumeViews.append(resumePercent)
-        let note = label(L("按整个账号判断；实际恢复须由服务端确认。"),11,.regular,muted); note.frame = NSRect(x:665,y:114,width:380,height:20); root.addSubview(note)
-        saveButton = button(L("保存会话设置"),self,#selector(savePolicy)); saveButton.frame = NSRect(x:660,y:81,width:150,height:32); root.addSubview(saveButton)
-        notice = label(L("先勾选会话，再设置策略。"),11,.regular,muted); notice.frame = NSRect(x:665,y:64,width:375,height:17); root.addSubview(notice)
-        for view in root.subviews.dropFirst(controlsStart) { view.frame.origin.y -= 110 }
+        inspectorTitle = label(L("选择一个会话"),18,.semibold); inspectorTitle.frame = NSRect(x:768,y:688,width:370,height:30); root.addSubview(inspectorTitle)
+        inspectorMeta = label(L("在左侧查看详情并选择监控"),11,.regular,muted); inspectorMeta.frame = NSRect(x:768,y:663,width:370,height:20); root.addSubview(inspectorMeta)
+        detailStatus = label("",12,.medium,accent); detailStatus.frame = NSRect(x:768,y:627,width:210,height:22); root.addSubview(detailStatus)
+        goalStatus = label("",12,.medium); goalStatus.frame = NSRect(x:768,y:600,width:210,height:22); root.addSubview(goalStatus)
+        relayStatus = label("",12,.medium,accent); relayStatus.frame = NSRect(x:768,y:573,width:365,height:22); root.addSubview(relayStatus)
+        observationReason = label("",11,.regular,muted); observationReason.frame = NSRect(x:768,y:517,width:370,height:52); observationReason.maximumNumberOfLines = 3; observationReason.lineBreakMode = .byWordWrapping; root.addSubview(observationReason)
+        goalCapability = label(L("Goal 控制能力尚未确认"),10,.regular,muted); goalCapability.frame = NSRect(x:768,y:495,width:370,height:20); root.addSubview(goalCapability)
+        openCodexButton = button(L("在 Codex 中打开"),self,#selector(openInCodex)); openCodexButton.frame = NSRect(x:982,y:625,width:160,height:28); root.addSubview(openCodexButton)
+        evidenceButton = button(L("查看依据"),self,#selector(showEvidence)); evidenceButton.frame = NSRect(x:982,y:598,width:160,height:28); root.addSubview(evidenceButton)
+        let policyHeading = label(L("监控策略").uppercased(),11,.semibold,muted)
+        policyHeading.frame = NSRect(x:768,y:453,width:365,height:20)
+        root.addSubview(policyHeading)
+        watchButton = NSButton(checkboxWithTitle:L("监控这个会话"),target:self,action:#selector(inspectorWatch)); watchButton.frame = NSRect(x:766,y:417,width:370,height:25); root.addSubview(watchButton)
+        goalOnly = NSButton(checkboxWithTitle:L("仅监控含 Goal 的会话"),target:self,action:#selector(policyChanged)); goalOnly.frame = NSRect(x:766,y:389,width:370,height:25); goalOnly.toolTip = L("仅筛选具有正式 Goal 的会话，不代表 Relay 可控制 Goal。当前 Goal 恢复须在 Codex 中手动操作。"); root.addSubview(goalOnly)
+        let separator = box(lineColor); separator.frame = NSRect(x:768,y:483,width:370,height:1); root.addSubview(separator)
+        strategyChoice = NSPopUpButton(frame:NSRect(x:765,y:349,width:375,height:30)); strategyChoice.addItems(withTitles:[L("额度耗尽后自动续接"), L("提前保留额度")]); strategyChoice.target = self; strategyChoice.action = #selector(policyChanged); root.addSubview(strategyChoice)
+        strategyHint = label("",11,.regular,muted); strategyHint.frame = NSRect(x:768,y:303,width:370,height:42); strategyHint.maximumNumberOfLines = 2; strategyHint.lineBreakMode = .byWordWrapping; root.addSubview(strategyHint)
+        windowChoice = NSPopUpButton(frame:NSRect(x:765,y:267,width:375,height:30)); windowChoice.addItems(withTitles:[L("五小时额度窗口"), L("每周额度窗口")]); windowChoice.target = self; windowChoice.action = #selector(policyChanged); root.addSubview(windowChoice); reserveViews.append(windowChoice)
+        let stopLabel = label(L("剩余额度 ≤ 此值时暂停"),12,.regular,muted); stopLabel.frame = NSRect(x:768,y:235,width:170,height:20); root.addSubview(stopLabel); reserveViews.append(stopLabel)
+        pauseField = NSTextField(string:"20"); pauseField.font = .systemFont(ofSize:17,weight:.medium); pauseField.delegate = self; pauseField.frame = NSRect(x:768,y:202,width:125,height:29); root.addSubview(pauseField); reserveViews.append(pauseField)
+        let percent = label("%",14,.medium,muted); percent.frame = NSRect(x:900,y:205,width:20,height:22); root.addSubview(percent); reserveViews.append(percent)
+        let continueLabel = label(L("何时自动继续"),12,.regular,muted); continueLabel.frame = NSRect(x:941,y:235,width:192,height:20); root.addSubview(continueLabel); reserveViews.append(continueLabel)
+        recoveryChoice = NSPopUpButton(frame:NSRect(x:938,y:201,width:202,height:30)); recoveryChoice.addItems(withTitles:[L("下一次额度刷新后"), L("剩余额度达到指定值")]); recoveryChoice.target = self; recoveryChoice.action = #selector(policyChanged); root.addSubview(recoveryChoice); reserveViews.append(recoveryChoice)
+        let resumeLabel = label(L("剩余额度 ≥"),11,.regular,muted); resumeLabel.frame = NSRect(x:941,y:172,width:109,height:19); root.addSubview(resumeLabel); resumeViews.append(resumeLabel)
+        resumeField = NSTextField(string:"50"); resumeField.font = .systemFont(ofSize:15,weight:.medium); resumeField.delegate = self; resumeField.frame = NSRect(x:1053,y:168,width:58,height:26); root.addSubview(resumeField); resumeViews.append(resumeField)
+        let resumePercent = label("%",12,.medium,muted); resumePercent.frame = NSRect(x:1117,y:172,width:18,height:19); root.addSubview(resumePercent); resumeViews.append(resumePercent)
+        let note = label(L("按整个账号判断；实际恢复须由服务端确认。"),11,.regular,muted); note.frame = NSRect(x:768,y:142,width:370,height:20); root.addSubview(note)
+        saveButton = button(L("保存会话设置"),self,#selector(savePolicy)); saveButton.frame = NSRect(x:764,y:99,width:378,height:33); root.addSubview(saveButton)
+        notice = label(L("先勾选会话，再设置策略。"),11,.regular,muted); notice.frame = NSRect(x:768,y:72,width:370,height:22); root.addSubview(notice)
         enableInspector(false)
     }
     var observationOnly:Bool { state["observation_only"] as? Bool == true }
@@ -414,7 +536,8 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
     }
     func setConnection(_ ok:Bool,_ message:String) {
         connected = ok; connection.stringValue = "● " + message
-        connection.textColor = ok ? NSColor(calibratedRed:0.18,green:0.52,blue:0.39,alpha:1) : muted
+        connection.textColor = ok ? mint : sideText
+        connection.toolTip = ok && observationOnly ? L("Quota and session history") : nil
     }
     @objc func refresh() { refreshState(force:true) }
     func refreshState(force:Bool) {
@@ -437,8 +560,6 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
             }
         }
         state = value; monitoring = value["monitoring"] as? Bool ?? false
-        sessionTip.stringValue = observationOnly ? L("Select sessions to observe") : L("勾选需要自动续接的会话")
-        subtitle.stringValue = observationOnly ? L("Quota and session history") : L("续航接力 · 让任务在额度恢复后继续")
         let online = value["connected"] as? Bool == true
         setConnection(online, online ? (observationOnly ? L("Codex · Read only") : L("已连接 Codex")) : L("Codex 未连接"))
         let capability = value["goal_control"] as? [String:Any] ?? [:]
@@ -480,16 +601,11 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
         menuQuota.title = quotaTitle.indices.filter { quotaValue[$0].stringValue != "—" }
             .map { quotaTitle[$0].stringValue + " " + quotaValue[$0].stringValue }.joined(separator:" / ")
         if menuQuota.title.isEmpty { menuQuota.title = L("额度尚未读取") }
-        allThreads = value["threads"] as? [[String:Any]] ?? []; filterThreads()
+        allThreads = value["threads"] as? [[String:Any]] ?? []
+        updateProjects()
+        filterThreads()
         if let id = currentID, let t = allThreads.first(where:{$0["id"] as? String == id}) { populate(t) }
-        let events = value["events"] as? [[String:Any]] ?? []
-        eventText.string = events.isEmpty ? L("还没有操作记录。选择会话并开始监控后，恢复与预算操作会记录在这里。") : events.map { e in
-            let action = e["action"] as? String ?? ""
-            let actionName = ["watch":L("加入监控"), "unwatch":L("移出监控"), "policy":L("保存会话策略"), "pause":L("达到预算，已停止"), "resume":L("已发送继续"), "monitor_start":L("开始监控"), "monitor_stop":L("暂停监控")][action] ?? action
-            let tid = e["thread_id"] as? String ?? ""
-            let name = self.allThreads.first(where:{$0["id"] as? String == tid})?["name"] as? String ?? String(tid.prefix(8))
-            return "\(timeText(e["at"]))   " + ((e["message"] as? String).map(L) ?? "\(actionName) · \(name)")
-        }.joined(separator:"\n")
+        renderActivity()
         let scheduler = value["schedule"] as? [String:Any] ?? [:]
         let scheduleMode = scheduleModeText(scheduler["mode"] as? String ?? "")
         if observationOnly && online {
@@ -501,17 +617,107 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
         }
         if let error = value["error"] as? String, !error.isEmpty { footer.stringValue = L(error); footer.textColor = .systemRed } else if external { footer.stringValue = L("另一个 Relay 实例正在监控；请先在原窗口暂停，或在其终端按 Ctrl+C。"); footer.textColor = muted } else if unavailable > 0 { footer.stringValue = L("\(unavailable) 个所选会话尚未连接，请在 Codex 中打开后刷新。"); footer.textColor = muted } else { footer.textColor = muted }
     }
+    func projectPath(_ thread:[String:Any]) -> String {
+        guard let path = thread["cwd"] as? String, !path.isEmpty else { return "" }
+        return (path as NSString).expandingTildeInPath
+    }
+
+    func projectName(_ path:String) -> String {
+        return path.isEmpty ? L("未分组") : (path as NSString).lastPathComponent
+    }
+
+    func navigationButton(_ title:String, path:String?) -> NSButton {
+        let control = NSButton(title:title, target:self, action:#selector(selectProject(_:)))
+        control.isBordered = false
+        control.alignment = .left
+        control.font = .systemFont(ofSize:13, weight:.medium)
+        control.lineBreakMode = .byTruncatingMiddle
+        control.wantsLayer = true
+        control.layer?.cornerRadius = 7
+        control.contentTintColor = .white
+        control.identifier = path.map { NSUserInterfaceItemIdentifier($0) }
+        control.toolTip = path.flatMap { $0.isEmpty ? nil : $0 } ?? title
+        control.setAccessibilityLabel(control.toolTip)
+        return control
+    }
+
+    func updateProjects() {
+        let groups = Dictionary(grouping:allThreads, by:projectPath)
+        if let path = selectedProject, groups[path] == nil { selectedProject = nil }
+        let paths = groups.keys.sorted { left, right in
+            if left.isEmpty || right.isEmpty { return !left.isEmpty }
+            let order = projectName(left).localizedStandardCompare(projectName(right))
+            return order == .orderedSame ? left < right : order == .orderedAscending
+        }
+        let labels = Dictionary(grouping:paths, by:projectName)
+        let entries = paths.map { path -> (String,String) in
+            let name = projectName(path)
+            let display = labels[name]?.count == 1 ? name : (path as NSString).abbreviatingWithTildeInPath
+            return (path, "   " + display + "   ·   " + String(groups[path]?.count ?? 0))
+        }
+        allButton.title = "   " + L("所有会话") + "   ·   " + String(allThreads.count)
+        allButton.layer?.backgroundColor = selectedProject == nil ? highlight.cgColor : nil
+        if !entries.elementsEqual(projectEntries, by: ==) {
+            projectEntries = entries
+            projectList.subviews.forEach { $0.removeFromSuperview() }
+            projectList.frame.size = NSSize(width:212,height:max(324,entries.count * 38))
+            for (index, entry) in entries.enumerated() {
+                let control = navigationButton(entry.1, path:entry.0)
+                control.frame = NSRect(x:0,y:index * 38,width:212,height:35)
+                projectList.addSubview(control)
+            }
+        }
+        for control in projectList.subviews {
+            control.layer?.backgroundColor = control.identifier?.rawValue == selectedProject ? highlight.cgColor : nil
+        }
+    }
+
+    @objc func selectProject(_ sender:NSButton) {
+        selectedProject = sender.identifier?.rawValue
+        updateProjects()
+        filterThreads()
+        renderActivity()
+    }
+
+    @objc func changeFilter() { filterThreads() }
+
+    func renderActivity() {
+        let ids = Set(allThreads.filter { selectedProject == nil || projectPath($0) == selectedProject }
+            .compactMap { $0["id"] as? String })
+        let events = (state["events"] as? [[String:Any]] ?? []).filter {
+            selectedProject == nil || ids.contains($0["thread_id"] as? String ?? "")
+        }
+        eventText.string = events.isEmpty ? L("还没有操作记录。选择会话并开始监控后，恢复与预算操作会记录在这里。") : events.map { e in
+            let action = e["action"] as? String ?? ""
+            let actionName = ["watch":L("加入监控"), "unwatch":L("移出监控"), "policy":L("保存会话策略"), "pause":L("达到预算，已停止"), "resume":L("已发送继续"), "monitor_start":L("开始监控"), "monitor_stop":L("暂停监控")][action] ?? action
+            let tid = e["thread_id"] as? String ?? ""
+            let name = self.allThreads.first(where:{$0["id"] as? String == tid})?["name"] as? String ?? String(tid.prefix(8))
+            return "\(timeText(e["at"]))   " + ((e["message"] as? String).map(L) ?? "\(actionName) · \(name)")
+        }.joined(separator:"\n")
+    }
+
     func filterThreads() {
-        let query = search.stringValue.trimmingCharacters(in:.whitespacesAndNewlines).lowercased()
-        visibleThreads = allThreads.filter { query.isEmpty || ($0["name"] as? String ?? "").lowercased().contains(query) }
-        let existing = currentID.flatMap { id in allThreads.first(where:{$0["id"] as? String == id}) }
-        let target = existing ?? allThreads.first(where:{$0["selected"] as? Bool == true})
+        let query = search.stringValue.trimmingCharacters(in:.whitespacesAndNewlines)
+        let scoped = allThreads.filter {
+            (selectedProject == nil || projectPath($0) == selectedProject)
+                && (watchedOnly.state == .off || $0["selected"] as? Bool == true)
+        }
+        visibleThreads = scoped.filter {
+            query.isEmpty || ($0["name"] as? String ?? "").localizedCaseInsensitiveContains(query)
+                || projectPath($0).localizedCaseInsensitiveContains(query)
+        }
+        listTitle.stringValue = selectedProject.map(projectName) ?? L("所有会话")
+        subtitle.stringValue = selectedProject.flatMap { $0.isEmpty ? nil : ($0 as NSString).abbreviatingWithTildeInPath }
+            ?? (observationOnly ? L("Select sessions to observe") : L("勾选需要自动续接的会话"))
+        subtitle.toolTip = subtitle.stringValue
+        let existing = currentID.flatMap { id in scoped.first(where:{$0["id"] as? String == id}) }
+        let target = existing ?? visibleThreads.first(where:{$0["selected"] as? Bool == true}) ?? visibleThreads.first
         restoringSelection = true
         table.reloadData()
         table.deselectAll(nil)
         restoringSelection = false
         emptyLabel.isHidden = !visibleThreads.isEmpty
-        emptyLabel.stringValue = query.isEmpty ? L("打开 Codex 后点击刷新，即可选择会话。") : L("没有匹配的会话")
+        emptyLabel.stringValue = allThreads.isEmpty ? L("打开 Codex 后点击刷新，即可选择会话。") : L("没有匹配的会话")
         if let id = target?["id"] as? String { focusThread(id) }
         else { clearInspector() }
     }
@@ -525,7 +731,8 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
         displayThread(thread)
     }
     func clearInspector() {
-        currentID = nil; dirty = false; currentGoalStatus = "unknown"; currentGoalControl = nil; currentGoalPauseControl = nil; currentObservation = [:]; evidenceButton.isEnabled = false
+        switchInspector(to:nil)
+        currentGoalStatus = "unknown"; currentGoalControl = nil; currentGoalPauseControl = nil; currentObservation = [:]; evidenceButton.isEnabled = false
         inspectorTitle.stringValue = L("选择一个会话")
         inspectorMeta.stringValue = L("点击左侧会话名称或勾选框，设置会自动显示。")
         detailStatus.stringValue = ""; goalStatus.stringValue = ""; relayStatus.stringValue = ""; observationReason.stringValue = ""; goalCapability.stringValue = ""; openCodexButton.isEnabled = false
@@ -538,6 +745,9 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
         if notification.object as? NSSearchField === search { filterThreads() } else { policyChanged() }
     }
     func numberOfRows(in tableView:NSTableView)->Int { return visibleThreads.count }
+    func tableView(_ tableView:NSTableView, rowViewForRow row:Int) -> NSTableRowView? {
+        return SessionRow()
+    }
     func tableView(_ tableView:NSTableView, viewFor column:NSTableColumn?, row:Int)->NSView? {
         let t = visibleThreads[row]; let selected = t["selected"] as? Bool ?? false
         if column?.identifier.rawValue == "check" {
@@ -547,12 +757,18 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
             let job = t["job"] as? [String:Any]
             let observation = t["observation"] as? [String:Any] ?? [:]
             let s = selected ? (observation["relay_status"] as? String ?? job?["status"] as? String ?? t["status"] as? String ?? L("已选择")) : ""
-            let l = label(statusText(s),11,.medium,selected ? accent : muted); return l
+            let cell = NSTableCellView()
+            let status = label(statusText(s),11,.medium,selected ? accent : muted)
+            status.frame = NSRect(x:0,y:30,width:132,height:21)
+            status.toolTip = status.stringValue
+            cell.addSubview(status)
+            cell.textField = status
+            return cell
         }
-        let v = NSView(frame:NSRect(x:0,y:0,width:435,height:61))
-        let title = label(t["name"] as? String ?? L("未命名会话"),13,.medium); title.frame = NSRect(x:0,y:30,width:425,height:22); v.addSubview(title)
+        let v = NSView(frame:NSRect(x:0,y:0,width:column?.width ?? 276,height:62))
+        let title = label(t["name"] as? String ?? L("未命名会话"),13,.medium); title.frame = NSRect(x:0,y:30,width:v.bounds.width-8,height:22); title.toolTip = title.stringValue; v.addSubview(title)
         let path = (t["cwd"] as? String ?? "").replacingOccurrences(of:NSHomeDirectory(),with:"~")
-        let sub = label(path,10,.regular,muted); sub.frame = NSRect(x:0,y:9,width:425,height:17); v.addSubview(sub); return v
+        let sub = label(path.isEmpty ? L("未分组") : path,11,.regular,muted); sub.frame = NSRect(x:0,y:9,width:v.bounds.width-8,height:17); sub.lineBreakMode = .byTruncatingMiddle; sub.toolTip = path; v.addSubview(sub); return v
     }
     func tableViewSelectionDidChange(_ notification:Notification) { if !restoringSelection { selectRow(table.selectedRow) } }
     func selectRow(_ row:Int) {
@@ -562,7 +778,7 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
     func displayThread(_ t:[String:Any]) {
         let id = t["id"] as? String
         let changed = currentID != id
-        if changed { dirty = false; currentID = id }
+        switchInspector(to:id)
         populate(t)
         if changed, let id = id, connected && !applyingCachedState {
             detailStatus.stringValue = L("正在读取会话状态…")
@@ -571,6 +787,32 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
                 if ok { self.populateObservation(result) }
                 else { self.detailStatus.stringValue = L(error) }
             }
+        }
+    }
+    private func switchInspector(to id:String?) {
+        guard currentID != id else { return }
+        if dirty, let previousID = currentID {
+            policyDrafts[previousID] = PolicyDraft(goalOnly:goalOnly.state,
+                strategy:strategyChoice.indexOfSelectedItem, window:windowChoice.indexOfSelectedItem,
+                recovery:recoveryChoice.indexOfSelectedItem,
+                pause:pauseField.currentEditor()?.string ?? pauseField.stringValue,
+                resume:resumeField.currentEditor()?.string ?? resumeField.stringValue)
+            if pauseField.currentEditor() != nil || resumeField.currentEditor() != nil {
+                window.makeFirstResponder(nil)
+            }
+        }
+        currentID = id
+        dirty = false
+        if let id = id, let draft = policyDrafts[id] {
+            goalOnly.state = draft.goalOnly
+            strategyChoice.selectItem(at:draft.strategy)
+            windowChoice.selectItem(at:draft.window)
+            recoveryChoice.selectItem(at:draft.recovery)
+            pauseField.stringValue = draft.pause
+            resumeField.stringValue = draft.resume
+            dirty = true
+            notice.stringValue = L("有未保存的设置")
+            notice.textColor = accent
         }
     }
     func populate(_ t:[String:Any]) {
@@ -588,8 +830,11 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
             resumeField.stringValue = String(format:"%g",p["resume_remaining"] as? Double ?? 50)
             windowChoice.selectItem(at:(p["window"] as? String == "secondary") ? 1 : 0)
         }
-        if !dirty { notice.stringValue = selected ? L("已选择此会话；修改后点击保存。") : L("先勾选会话，再设置策略。") }
-        if observationOnly { notice.stringValue = L("Observation settings locked") }
+        if !dirty {
+            notice.stringValue = selected ? L("已选择此会话；修改后点击保存。") : L("先勾选会话，再设置策略。")
+            notice.textColor = muted
+        }
+        if observationOnly { notice.stringValue = L("Observation settings locked"); notice.textColor = muted }
         enableInspector(selected)
     }
     func populateObservation(_ t:[String:Any]) {
@@ -726,13 +971,21 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
     @objc func toggleMonitor() { mutate("monitor",["enabled":!monitoring]) }
     func mutate(_ action:String,_ params:[String:Any]) {
         guard !busy else { return }; busy = true; monitorButton.isEnabled = false; saveButton.isEnabled = false
+        enableInspector(watchButton.state == .on)
         notice.stringValue = action == "monitor" ? L("正在切换监控状态…") : L("正在保存…"); notice.textColor = muted
         backend.request(action,params) { [weak self] ok,result,error in
             guard let self = self else { return }; self.busy = false
             if ok {
-                if action == "watch" || action == "policy" { self.dirty = false }
+                let updatesPolicy = action == "watch" || action == "policy"
+                let id = params["thread_id"] as? String
+                if updatesPolicy, let id = id {
+                    self.policyDrafts.removeValue(forKey:id)
+                    if self.currentID == id { self.dirty = false }
+                }
                 self.apply(result)
-                if action == "watch" || action == "policy" { self.notice.stringValue = L("设置已保存"); self.notice.textColor = muted }
+                if updatesPolicy, id == self.currentID {
+                    self.notice.stringValue = L("设置已保存"); self.notice.textColor = muted
+                }
             }
             else { self.displayError(error); self.refresh() }
         }
@@ -770,8 +1023,8 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
         staleThread["observation"] = ["relay_status":"stale_record","goal_status":"usageLimited","reason":L("旧 Goal 中断已处理")]
         staleThread["job"] = ["status":"waiting"]
         let savedRows = visibleThreads; visibleThreads = [staleThread]
-        let staleCell = tableView(table,viewFor:table.tableColumns[2],row:0) as! NSTextField
-        checks["stale_record_overrides_waiting_label"] = staleCell.stringValue == L("历史恢复待清理")
+        let staleCell = tableView(table,viewFor:table.tableColumns[2],row:0) as? NSTableCellView
+        checks["stale_record_overrides_waiting_label"] = staleCell?.textField?.stringValue == L("历史恢复待清理")
         visibleThreads = savedRows
         checks["evidence_is_readonly_snapshot"] = evidenceButton.isEnabled && evidenceText().contains("observation") && evidenceText().contains("policy") && evidenceText().contains("preview-test")
         state["goal_control"] = ["enabled":true,"supported":true,"trusted":false]
@@ -853,6 +1106,41 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
         var cachedFixture = backend.fixture; cachedFixture["cached"] = true
         apply(cachedFixture)
         checks["cached_auto_selection_does_not_read_detail"] = backend.lastMockAction == "state" && currentID != nil
+        var projectFixture = cachedFixture
+        projectFixture["threads"] = [
+            ["id":"a","name":"One","cwd":"/work/client","selected":true],
+            ["id":"b","name":"Two","cwd":"/work/client","selected":false],
+            ["id":"c","name":"Three","cwd":"/other/client","selected":false],
+            ["id":"d","name":"Four","selected":false]
+        ]
+        projectFixture["events"] = [["thread_id":"a","message":"event-a"],["thread_id":"c","message":"event-c"]]
+        apply(projectFixture)
+        let folders = projectList.subviews.compactMap { $0 as? NSButton }
+        checks["project_groups_by_full_path"] = folders.count == 3 && folders.contains { $0.title.contains("/work/client") }
+        folders.first { $0.identifier?.rawValue == "/work/client" }?.performClick(nil)
+        checks["project_filters_sessions_and_activity"] = visibleThreads.count == 2 && eventText.string.contains("event-a") && !eventText.string.contains("event-c")
+        watchedOnly.performClick(nil)
+        checks["watched_filter_within_project"] = visibleThreads.count == 1 && currentID == "a"
+        watchedOnly.performClick(nil)
+        apply(projectFixture)
+        checks["project_survives_refresh"] = selectedProject == "/work/client" && visibleThreads.count == 2
+        strategyChoice.selectItem(at:1)
+        windowChoice.selectItem(at:1)
+        recoveryChoice.selectItem(at:1)
+        goalOnly.state = .on
+        pauseField.stringValue = "31"
+        resumeField.stringValue = "63"
+        policyChanged()
+        folders.first { $0.identifier?.rawValue == "" }?.performClick(nil)
+        checks["missing_path_remains_accessible"] = visibleThreads.count == 1 && currentID == "d"
+        checks["draft_does_not_leak_to_other_project"] = !dirty && pauseField.stringValue == "20"
+        folders.first { $0.identifier?.rawValue == "/work/client" }?.performClick(nil)
+        checks["project_switch_restores_policy_draft"] = currentID == "a" && dirty && saveButton.isEnabled
+            && pauseField.stringValue == "31" && resumeField.stringValue == "63" && goalOnly.state == .on
+            && strategyChoice.indexOfSelectedItem == 1 && windowChoice.indexOfSelectedItem == 1
+            && recoveryChoice.indexOfSelectedItem == 1
+        allButton.performClick(nil)
+        checks["return_to_all_sessions"] = visibleThreads.count == 4 && selectedProject == nil
         var readOnly = backend.fixture
         readOnly["observation_only"] = true
         readOnly["quotas"] = ["rateLimits":["primary":["windowDurationMins":10080,"usedPercent":23]]]

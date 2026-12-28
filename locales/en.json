@@ -272,5 +272,13 @@
   "Additional quota": "Additional quota",
   "No additional window reported": "No additional window reported",
   "Quota and session history": "Quota and session history",
-  "Select sessions to observe": "Select sessions to observe"
+  "Select sessions to observe": "Select sessions to observe",
+  "所有会话": "All sessions",
+  "项目": "Projects",
+  "未分组": "Unassigned",
+  "账号额度": "Account usage",
+  "会话详情": "Session details",
+  "监控策略": "Monitoring policy",
+  "搜索名称或路径": "Search by name or path",
+  "仅显示已监控会话": "Watched only"
 }

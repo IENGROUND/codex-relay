@@ -109,6 +109,30 @@ class GUIServiceTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state['unavailable_count'],1)
         self.assertEqual(state['threads'][0]['status'],'unavailable')
         self.assertIn('Codex',state['threads'][0]['live_error'])
+
+    async def test_saved_project_path_survives_missing_session_and_reconnect(self):
+        self.client.thread['cwd'] = '/work/original'
+        await self.service.dispatch('watch', {'thread_id':'s1','enabled':True})
+        self.assertEqual(self.service.store.watched()[0]['cwd'], '/work/original')
+
+        async def empty_list(**kwargs): return []
+        self.client.list_threads = empty_list
+        self.client.thread['cwd'] = '/work/updated'
+        state = await self.service.dispatch('state', {})
+        self.assertEqual(state['threads'][0]['cwd'], '/work/updated')
+
+        async def offline(*args, **kwargs): raise RuntimeError('offline')
+        self.client.read_thread = offline
+        state = await self.service.dispatch('state', {})
+        self.assertEqual(state['threads'][0]['cwd'], '/work/updated')
+        self.assertEqual(state['threads'][0]['status'], 'unavailable')
+        self.client.list_threads = offline
+        reopened = RelayService(self.service.db_path, self.client, timeline_fetch=empty_timeline)
+        self.addAsyncCleanup(reopened.close)
+        state = await reopened.dispatch('state', {})
+        self.assertFalse(state['connected'])
+        self.assertEqual(state['threads'][0]['cwd'], '/work/updated')
+
     async def test_another_controller_is_visible_and_blocks_start(self):
         await self.service.dispatch('watch',{'thread_id':'s1','enabled':True})
         other = MonitorLease(self.service.db_path)
