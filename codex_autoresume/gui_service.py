@@ -154,13 +154,17 @@ class RelayService:
         for t in threads:
             tid = t['id']
             seen.add(tid)
+            cwd = t.get('cwd')
+            if tid in watched:
+                self.store.remember_watch_path(tid, cwd)
+                cwd = cwd or watched[tid]['cwd']
             result.append({'id': tid, 'name': t.get('name') or (t.get('preview') or '未命名会话')[:100],
-                'cwd': t.get('cwd', ''), 'updated_at': t.get('updatedAt'),
+                'cwd': cwd or '', 'updated_at': t.get('updatedAt'),
                 'selected': tid in watched, 'status': state_name(t.get('status')),
                 'job': latest_jobs.get(tid), 'policy': self.store.policy(tid)})
         for tid, w in watched.items():
             if tid not in seen:
-                result.append({'id':tid, 'name':w['label'] or '已选择的会话', 'cwd':'',
+                result.append({'id':tid, 'name':w['label'] or '已选择的会话', 'cwd':w['cwd'] or '',
                     'selected':True, 'status':'notLoaded', 'job':latest_jobs.get(tid), 'policy':self.store.policy(tid)})
         if connected:
             for row in result:
@@ -171,6 +175,9 @@ class RelayService:
                     row['status'] = state_name(live.get('status'))
                     row['turn_status'] = (live.get('turns') or [{}])[-1].get('status')
                     row['model'] = live.get('model')
+                    cwd = live.get('cwd')
+                    self.store.remember_watch_path(row['id'], cwd)
+                    row['cwd'] = cwd or row['cwd']
                     row['goal_status'] = (live.get('goal') or {}).get('status')
                     row['observation'] = describe(live,row['policy'],self.store.thread_jobs(row['id']),
                         limits=quotas,monitoring=self.monitoring,selected=True,
@@ -231,7 +238,7 @@ class RelayService:
                     thread = await self.client.read_thread(tid)
                     limits = await self.client.limits()
                     if not limits.get('accountId'): raise ValueError('无法确认当前账号，未启用此会话。')
-                    self.store.watch(tid, limits['accountId'], thread.get('name'))
+                    self.store.watch(tid, limits['accountId'], thread.get('name'), cwd=thread.get('cwd'))
                     self.store.event(tid, 'watch', '已加入监控列表')
                 else:
                     self.store.unwatch(tid)
@@ -268,6 +275,7 @@ class RelayService:
             elif action == 'detail':
                 await self.connect()
                 t = await self.client.read_thread(params['thread_id'])
+                self.store.remember_watch_path(t['id'], t.get('cwd'))
                 last = (t.get('turns') or [{}])[-1]
                 detail = {'id':t['id'], 'name':t.get('name'), 'status':state_name(t.get('status')),
                     'goal_status':(t.get('goal') or {}).get('status'), 'model':t.get('model'),
