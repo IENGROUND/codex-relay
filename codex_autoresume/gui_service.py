@@ -171,6 +171,7 @@ class RelayService:
                     row['status'] = state_name(live.get('status'))
                     row['turn_status'] = (live.get('turns') or [{}])[-1].get('status')
                     row['model'] = live.get('model')
+                    row['cwd'] = live.get('cwd') or row['cwd']
                     row['goal_status'] = (live.get('goal') or {}).get('status')
                     row['observation'] = describe(live,row['policy'],self.store.thread_jobs(row['id']),
                         limits=quotas,monitoring=self.monitoring,selected=True,

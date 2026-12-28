@@ -272,7 +272,15 @@ enum RelayLanguage {
     "文档": "Documentation",
     "额度": "Usage",
     "按当前额度策略暂停 Goal": "Pause Goal using this policy",
-    "旧 Goal 中断已处理，已取消重复恢复": "Previous Goal interruption handled. Duplicate recovery cancelled."
+    "旧 Goal 中断已处理，已取消重复恢复": "Previous Goal interruption handled. Duplicate recovery cancelled.",
+    "所有会话": "All sessions",
+    "项目": "Projects",
+    "未分组": "Unassigned",
+    "账号额度": "Account usage",
+    "会话详情": "Session details",
+    "监控策略": "Monitoring policy",
+    "搜索名称或路径": "Search by name or path",
+    "仅显示已监控会话": "Watched only"
     ]
     static let keys = catalog.keys.sorted { $0.count > $1.count }
 }
