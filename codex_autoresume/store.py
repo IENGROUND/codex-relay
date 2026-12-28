@@ -8,7 +8,7 @@ from pathlib import Path
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS watched (
-    thread_id TEXT PRIMARY KEY, account_id TEXT, label TEXT, created_at REAL NOT NULL
+    thread_id TEXT PRIMARY KEY, account_id TEXT, label TEXT, created_at REAL NOT NULL, cwd TEXT
 );
 CREATE TABLE IF NOT EXISTS jobs (
     thread_id TEXT NOT NULL, failed_turn_id TEXT NOT NULL, account_id TEXT,
@@ -39,6 +39,12 @@ class Store:
         if 'context' not in columns:
             self.db.execute("ALTER TABLE jobs ADD COLUMN context TEXT")
 
+        columns = {r[1] for r in self.db.execute("PRAGMA table_info(watched)")}
+        if 'orca_session' not in columns:
+            self.db.execute("ALTER TABLE watched ADD COLUMN orca_session TEXT")
+        if 'cwd' not in columns:
+            self.db.execute("ALTER TABLE watched ADD COLUMN cwd TEXT")
+
         columns = {r[1] for r in self.db.execute("PRAGMA table_info(policies)")}
         for name, declaration in {
             'mode': "TEXT", 'stop_remaining': 'REAL',
@@ -63,8 +69,28 @@ class Store:
     def set_setting(self, key: str, value):
         self.db.execute("INSERT INTO settings VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, json.dumps(value)))
 
-    def watch(self, thread_id, account_id=None, label=None):
-        self.db.execute("INSERT INTO watched VALUES(?,?,?,?) ON CONFLICT(thread_id) DO UPDATE SET account_id=excluded.account_id,label=excluded.label", (thread_id, account_id, label, time.time()))
+    def watch(self, thread_id, account_id=None, label=None, *, cwd=None):
+        self.db.execute("""INSERT INTO watched (thread_id,account_id,label,created_at,cwd)
+            VALUES (?,?,?,?,?) ON CONFLICT(thread_id) DO UPDATE SET
+            account_id=excluded.account_id,label=excluded.label,cwd=COALESCE(excluded.cwd,watched.cwd)""",
+            (thread_id, account_id, label, time.time(), cwd or None))
+
+    def allow_orca(self, tid, sid):
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            self.db.execute("UPDATE watched SET orca_session=? WHERE thread_id=?", (sid, tid))
+            if sid:
+                self.db.execute("""
+                    UPDATE jobs SET context=json_set(context, '$.orca_session', ?)
+                    WHERE thread_id=? AND status='waiting' AND attempts=0
+                      AND account_id=(SELECT account_id FROM watched WHERE thread_id=?)
+                      AND json_extract(context, '$.orca_session') <> ?
+                    """, (sid, tid, tid, sid))
+
+    def remember_watch_path(self, thread_id, cwd):
+        if cwd:
+            self.db.execute("UPDATE watched SET cwd=? WHERE thread_id=? AND cwd IS NOT ?",
+                            (cwd, thread_id, cwd))
 
     def unwatch(self, thread_id):
         self.db.execute("DELETE FROM watched WHERE thread_id=?", (thread_id,))

@@ -14,8 +14,9 @@ import sys
 import time
 import logging
 from logging.handlers import RotatingFileHandler
-from . import __version__
+from . import __version__, orca
 from .polling import polling_settings, schedule_plan
+from .reset_timeline import POLL_SECONDS, advance_cursor, fetch_timeline, finish_probe, pending_probe
 
 log = logging.getLogger(__name__)
 from .daemon import Watchdog
@@ -24,6 +25,88 @@ from .rules import state_name
 from .store import Store
 from .lease import MonitorLease
 from .observations import describe, event_message
+
+
+def project_path(cwd):
+    """Group linked Git worktrees by the main checkout without changing session paths."""
+    if not cwd:
+        return ''
+    try:
+        path = Path(cwd).expanduser()
+        if not path.is_absolute():
+            return cwd
+        for root in (path, *path.parents):
+            marker = root / '.git'
+            if not marker.exists():
+                continue
+            if not marker.is_file():
+                return cwd
+            prefix, _, target = marker.read_text().rstrip('\r\n').partition('gitdir: ')
+            if prefix or not target:
+                return cwd
+            admin = (root / target).resolve(strict=True)
+            if admin.parent.name != 'worktrees':
+                return cwd
+            common = (admin / (admin / 'commondir').read_text().rstrip('\r\n')).resolve(strict=True)
+            if common.name != '.git' or common != admin.parent.parent:
+                return cwd
+            backlink = (admin / 'gitdir').read_text().rstrip('\r\n')
+            if (admin / backlink).samefile(marker):
+                return str(common.parent)
+            return cwd
+    except (OSError, RuntimeError, ValueError):
+        return cwd
+    return cwd
+
+
+def session_projects(rows, origins):
+    by_path = {}
+    for row in rows:
+        urls = by_path.setdefault(row['cwd'], set())
+        origin = origins.get(row['id'])
+        if origin:
+            urls.add(origin.rstrip('/').removesuffix('.git'))
+    projects = {cwd: project_path(cwd) for cwd in by_path}
+    workspace = Path.home() / 'orca' / 'workspaces'
+    roots = {}
+    missing = {}
+    siblings = {}
+    for cwd, project in projects.items():
+        if not project:
+            continue
+        path = Path(project).expanduser() if project.startswith('~/') else Path(project)
+        if path.is_relative_to(workspace):
+            parts = path.relative_to(workspace).parts
+            if len(parts) >= 2 and not (workspace / parts[0] / parts[1]).exists():
+                missing[cwd] = parts[0]
+        elif path.is_absolute() and (path / '.git').is_dir():
+            roots.setdefault(path.name, {}).setdefault(str(path), set()).update(by_path[cwd])
+        elif path.is_absolute() and by_path[cwd] and not path.exists():
+            siblings[cwd] = path
+
+    # Only infer deleted sibling checkouts when the parent, name and recorded remote agree.
+    for cwd, path in siblings.items():
+        matches = [root for name, candidates in roots.items() if path.name.startswith(name + '-')
+                   for root, urls in candidates.items() if Path(root).parent == path.parent and urls & by_path[cwd]]
+        if len(matches) == 1:
+            projects[cwd] = matches[0]
+
+    # Removed Orca worktrees retain their workspace path and Git origin in Codex history.
+    for cwd, name in missing.items():
+        candidates = roots.get(name, {})
+        known = by_path[cwd]
+        matches = [root for root, urls in candidates.items() if not known or not urls or known & urls]
+        if len(matches) == 1:
+            projects[cwd] = matches[0]
+        elif not candidates:
+            projects[cwd] = str(workspace / name)
+    return projects
+
+
+def unavailable_count(rows):
+    return sum(1 for row in rows if row['selected'] and
+               (row['status'] == 'unavailable' or
+                (row['status'] == 'notLoaded' and not row.get('orca_available'))))
 
 
 def friendly_error(exc):
@@ -44,18 +127,24 @@ def friendly_error(exc):
 
 
 class RelayService:
-    def __init__(self, db=None, client=None):
+    def __init__(self, db=None, client=None, *, timeline_fetch=fetch_timeline):
         self.db_path = db or os.getenv('CODEX_RELAY_DB', os.getenv(
             'CODEX_AUTORESUME_DB', '~/.local/share/codex-autoresume/state.sqlite3'))
         self.store = Store(self.db_path)
         self.lease = MonitorLease(self.db_path)
-        self.client = client or DesktopClient(os.getenv('CODEX_BINARY', 'codex'))
+        self.client = client or DesktopClient(os.getenv('CODEX_BINARY', 'codex'), allow_observation=True)
+        self.orca_enabled = client is None
         self.lock = asyncio.Lock()
         self.monitoring = False
         self.monitor_task = None
+        self.timeline_task = None
+        self.timeline_fetch = timeline_fetch
+        self.reset_probe_pending = False
+        self.sleeping = False
         self.last_error = None
         self.last_cycle = None
         self.watcher = Watchdog(self.store, self.client, interval=30)
+        self.watcher.can_act = lambda: self.monitoring and not self.sleeping
         self.wake = asyncio.Event()
         self.next_check_at = None
         self.poll_failures = 0
@@ -68,11 +157,19 @@ class RelayService:
         self._quota_observed_at = None
         self.watcher.recheck_waiting = True
 
+    @property
+    def observation_only(self):
+        return getattr(self.client, 'observation_only', False)
+
     async def connect(self):
+        if self.orca_enabled:
+            self.client.orca_targets = {w['thread_id']: w['orca_session'] for w in self.store.watched()
+                                        if w['orca_session']}
         api_ready = not hasattr(self.client, 'proc') or bool(self.client.proc and self.client.proc.returncode is None)
         if not (getattr(self.client,'connected',False) and api_ready):
             await self.client.close()
             await self.client.start()
+            self._last_goal_enabled = None
         configure=getattr(self.client,'configure_goal_control',None)
         enabled = bool(self.store.setting('goal_accessibility_enabled',False))
         if configure and (enabled != self._last_goal_enabled or time.time()-self._last_capability_probe >= 60):
@@ -112,13 +209,14 @@ class RelayService:
             row['observation']=self.add_schedule(row.get('observation',{}),tid)
         jobs=[j for tid in watched for j in self.store.thread_jobs(tid)]
         names={r['id']:r['name'] for r in value.get('threads',[])}
-        value.update(connected=getattr(self.client,'connected',value.get('connected',False)),monitoring=self.monitoring,
+        value.update(connected=value['connected'] and getattr(self.client,'connected',True),
+            observation_only=self.observation_only,monitoring=self.monitoring,
             last_cycle=self.last_cycle,next_check_at=self.next_check_at,
             error=self.last_error if self.monitoring else value.get('error'),cached=True,
             quotas=limits,quota_checked_at=max(self._quota_observed_at or 0,self.watcher.last_limits_at or 0) or None,
             polling=polling_settings(self.store.setting('polling',{})),schedule=self.schedule,
             goal_control=getattr(self.client,'goal_capability',value.get('goal_control',{})),
-            watched_count=len(watched),unavailable_count=sum(r.get('selected') and r.get('status') in {'unavailable','notLoaded'} for r in value.get('threads',[])),
+            watched_count=len(watched),unavailable_count=unavailable_count(value['threads']),
             waiting_count=sum(j['status']=='waiting' for j in jobs),attention_count=sum(j['status']=='needs_attention' for j in jobs),
             events=[dict(e,message=event_message(e)+(' · '+names.get(e['thread_id'],e['thread_id'][:8]) if e['thread_id']!='-' else '')) for e in self.store.events(30)])
         return value
@@ -148,13 +246,17 @@ class RelayService:
         for t in threads:
             tid = t['id']
             seen.add(tid)
+            cwd = t.get('cwd')
+            if tid in watched:
+                self.store.remember_watch_path(tid, cwd)
+                cwd = cwd or watched[tid]['cwd']
             result.append({'id': tid, 'name': t.get('name') or (t.get('preview') or '未命名会话')[:100],
-                'cwd': t.get('cwd', ''), 'updated_at': t.get('updatedAt'),
+                'cwd': cwd or '', 'updated_at': t.get('updatedAt'),
                 'selected': tid in watched, 'status': state_name(t.get('status')),
                 'job': latest_jobs.get(tid), 'policy': self.store.policy(tid)})
         for tid, w in watched.items():
             if tid not in seen:
-                result.append({'id':tid, 'name':w['label'] or '已选择的会话', 'cwd':'',
+                result.append({'id':tid, 'name':w['label'] or '已选择的会话', 'cwd':w['cwd'] or '',
                     'selected':True, 'status':'notLoaded', 'job':latest_jobs.get(tid), 'policy':self.store.policy(tid)})
         if connected:
             for row in result:
@@ -165,6 +267,9 @@ class RelayService:
                     row['status'] = state_name(live.get('status'))
                     row['turn_status'] = (live.get('turns') or [{}])[-1].get('status')
                     row['model'] = live.get('model')
+                    cwd = live.get('cwd')
+                    self.store.remember_watch_path(row['id'], cwd)
+                    row['cwd'] = cwd or row['cwd']
                     row['goal_status'] = (live.get('goal') or {}).get('status')
                     row['observation'] = describe(live,row['policy'],self.store.thread_jobs(row['id']),
                         limits=quotas,monitoring=self.monitoring,selected=True,
@@ -176,17 +281,25 @@ class RelayService:
             if row['selected'] and 'observation' not in row:
                 row['observation'] = dict(turn_status='unknown',goal_status='unknown',relay_status='unavailable',
                     reason=row.get('live_error') or '当前无法读取会话，尚未确认状态。',checked_at=self.store.check(row['id']).get('checked_at'))
+        sessions = await orca.available() if self.orca_enabled and connected else {}
+        origins = {t['id']: (t.get('gitInfo') or {}).get('originUrl') for t in threads}
+        projects = await asyncio.to_thread(session_projects, result, origins)
         for row in result:
+            row['project_path'] = projects[row['cwd']]
+            tid = row['id']
+            grant = watched.get(tid, {}).get('orca_session')
+            row['orca_enabled'] = bool(grant)
+            row['orca_available'] = tid in sessions and (not grant or sessions[tid] == grant)
             if row.get('observation'):row['observation']=self.add_schedule(row['observation'],row['id'])
         names={r['id']:r['name'] for r in result}
         events=[{**e,'message':event_message(e) + (' · '+names.get(e['thread_id'],e['thread_id'][:8]) if e['thread_id']!='-' else ''),
                  'name':names.get(e['thread_id'],'')} for e in self.store.events(30)]
-        result_state = {'connected': connected, 'monitoring':self.monitoring, 'external_monitor':self.lease.busy(), 'error':error,
+        result_state = {'connected': connected, 'observation_only': self.observation_only, 'monitoring':self.monitoring, 'external_monitor':self.lease.busy(), 'error':error,
             'quotas':quotas, 'threads':result,
             'goal_control':getattr(self.client,'goal_capability',{'supported':False,'enabled':False,'trusted':False,'reason':'当前运行环境未连接辅助功能控制器。'}), 'watched_count':len(watched),
             'waiting_count':sum(j['status']=='waiting' and j['thread_id'] in watched for j in jobs),
             'attention_count':sum(j['status']=='needs_attention' and j['thread_id'] in watched for j in jobs),
-            'unavailable_count':sum(r['selected'] and r['status'] in {'unavailable','notLoaded'} for r in result),
+            'unavailable_count':unavailable_count(result),
             'last_cycle':self.last_cycle, 'updated_at':time.time(), 'events':events,
             'polling':polling_settings(self.store.setting('polling',{})), 'next_check_at':self.next_check_at,'cached':False,
             'schedule':self.schedule,'quota_checked_at':self._quota_observed_at}
@@ -194,17 +307,44 @@ class RelayService:
         return result_state
 
     async def dispatch(self, action, params):
+        if action == 'system_sleep':
+            self.sleeping = bool(params['sleeping'])
+            self.wake.set()
+            if self.sleeping:
+                await self.stop_timeline()
+            elif self.monitoring and self.timeline_task is None:
+                self.reset_probe_pending = pending_probe(self.store) is not None
+                self.timeline_task = asyncio.create_task(self.timeline_loop())
+            return {}
         if action == 'monitor' and not params.get('enabled'):
             await self.stop_monitor()
             async with self.lock: return await self.state()
         async with self.lock:
             if action == 'state':
                 force=bool(params.get('force',True))
+                if force and self.observation_only and not self.monitoring:
+                    # Never promote a running observation session to automatic control.
+                    await self.client.close()
+                    self.client.observation_only = False
                 if force and self.monitoring:
                     self.force_monitor_check=True
                     self.wake.set()
                 return await self.state(force=force)
-            if action == 'polling':
+            if action == 'orca_permission':
+                tid = params['thread_id']
+                watch = next((w for w in self.store.watched() if w['thread_id'] == tid), None)
+                if not self.orca_enabled or not watch:
+                    raise ValueError('Select this session for monitoring first')
+                sid = None
+                if params.get('enabled') is True:
+                    sid = (await orca.available()).get(tid)
+                    if not sid:
+                        raise ValueError('Orca IPC unavailable')
+                    await self.connect()
+                    if (await self.client.limits()).get('accountId') != watch['account_id']:
+                        raise ValueError('Orca account changed')
+                self.store.allow_orca(tid, sid)
+            elif action == 'polling':
                 settings=polling_settings(params)
                 self.store.set_setting('polling',settings)
                 self.store.event('-','polling','Polling intervals updated')
@@ -216,7 +356,7 @@ class RelayService:
                     thread = await self.client.read_thread(tid)
                     limits = await self.client.limits()
                     if not limits.get('accountId'): raise ValueError('无法确认当前账号，未启用此会话。')
-                    self.store.watch(tid, limits['accountId'], thread.get('name'))
+                    self.store.watch(tid, limits['accountId'], thread.get('name'), cwd=thread.get('cwd'))
                     self.store.event(tid, 'watch', '已加入监控列表')
                 else:
                     self.store.unwatch(tid)
@@ -253,6 +393,7 @@ class RelayService:
             elif action == 'detail':
                 await self.connect()
                 t = await self.client.read_thread(params['thread_id'])
+                self.store.remember_watch_path(t['id'], t.get('cwd'))
                 last = (t.get('turns') or [{}])[-1]
                 detail = {'id':t['id'], 'name':t.get('name'), 'status':state_name(t.get('status')),
                     'goal_status':(t.get('goal') or {}).get('status'), 'model':t.get('model'),
@@ -268,37 +409,79 @@ class RelayService:
                 # Lease is shared with CLI: never report paused while silently starting a second controller.
                 if not self.monitoring:
                     self.lease.acquire()
-                    self.store.abandoned()
+                    if not self.observation_only:
+                        self.store.abandoned()
                     self.store.set_setting('watch_all', False)
                     self.monitoring = True
                     self.last_error = None
                     self.store.event('-', 'monitor_start', '开始监控所选会话')
                     self.monitor_task = asyncio.create_task(self.monitor_loop())
+                    if not self.sleeping:
+                        self.timeline_task = asyncio.create_task(self.timeline_loop())
             else:
                 raise ValueError('不支持的操作')
             self.force_monitor_check=True
             self.wake.set()
             return await self.state()
 
+    async def timeline_loop(self):
+        while self.monitoring and not self.sleeping:
+            try:
+                if self.store.watched():
+                    events = await self.timeline_fetch()
+                    if self.monitoring and not self.sleeping and self.store.watched():
+                        if advance_cursor(self.store, events):
+                            self.reset_probe_pending = True
+                            self.wake.set()
+            except Exception as exc:
+                log.warning('Public reset timeline unavailable: %s', type(exc).__name__)
+            await asyncio.sleep(POLL_SECONDS)
+
+    async def stop_timeline(self):
+        self.reset_probe_pending = False
+        task, self.timeline_task = self.timeline_task, None
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
     async def monitor_loop(self):
         while self.monitoring:
+            self.wake.clear()
+            if self.sleeping:
+                await self.wake.wait()
+                continue
             settings=polling_settings(self.store.setting('polling',{}))
             self.watcher.interval=settings['check_seconds']
-            self.wake.clear();checked_ids=set();checks=[]
+            checked_ids=set();checks=[]
             try:
                 async with self.lock:
                     if not self.monitoring: break
+                    if self.sleeping: continue
                     watched=self.store.watched();now=time.time()
                     old=self.schedule.get('threads',{})
-                    checked_ids={w['thread_id'] for w in watched if self.force_monitor_check or
+                    force_probe = self.reset_probe_pending
+                    self.reset_probe_pending = False
+                    checked_ids={w['thread_id'] for w in watched if self.force_monitor_check or force_probe or
                                  old.get(w['thread_id'],{}).get('next_check_at',0)<=now+.05}
+                    probe = pending_probe(self.store) if checked_ids else None
+                    if probe is not None:
+                        checked_ids = {w['thread_id'] for w in watched}
                     self.force_monitor_check=False
                     self.watcher.check_ids=checked_ids
                     self.watcher.latest_threads={tid:v for tid,v in self.watcher.latest_threads.items() if tid in {w['thread_id'] for w in watched}}
                     if checked_ids:
                         await self.connect()
+                        if not self.monitoring or self.sleeping:
+                            continue
                         cycle_start=time.time()
-                        await self.watcher.once()
+                        if probe is not None:
+                            await self.watcher.once(refresh_limits=True)
+                            if (self.monitoring and not self.sleeping and self.watcher.last_quota_error is None
+                                    and (self.watcher.last_limits_at or 0) >= cycle_start):
+                                finish_probe(self.store, probe)
+                        else:
+                            await self.watcher.once()
                         checks=[self.store.check(tid) for tid in checked_ids]
                         for tid in checked_ids:
                             c=self.store.check(tid)
@@ -330,6 +513,7 @@ class RelayService:
         if self.monitoring: self.store.event('-', 'monitor_stop', '已暂停监控，未停止 Codex 任务')
         self.monitoring = False
         self.wake.set()
+        await self.stop_timeline()
         self.next_check_at = None
         self.schedule = {"mode":"monitor_paused","threads":{}}
         task = self.monitor_task
@@ -374,24 +558,51 @@ def configure_logging():
 async def main():
     configure_logging()
     service = RelayService()
-    try:
+    requests = asyncio.Queue()
+
+    async def respond(request):
+        try:
+            async with asyncio.timeout(90):
+                result = await service.dispatch(request['action'], request.get('params') or {})
+            response = {'id':request.get('id'), 'ok':True, 'result':result}
+        except Exception as exc:
+            response = {'id':request.get('id'), 'ok':False, 'error':friendly_error(exc)}
+        return write_response(response, sys.stdout)
+
+    async def receive():
+        # Power notifications must reach the monitor even during a slow UI RPC.
+        # Other UI requests still execute in arrival order.
         while True:
             line = await asyncio.to_thread(sys.stdin.readline)
             if not line: break
-            request = {}
             try:
                 request = json.loads(line)
-                async with asyncio.timeout(90):
-                    result = await service.dispatch(request['action'], request.get('params') or {})
-                response = {'id':request.get('id'), 'ok':True, 'result':result}
-            except Exception as exc:
-                response = {'id':request.get('id'), 'ok':False, 'error':friendly_error(exc)}
-            if not write_response(response,sys.stdout):
+                if not isinstance(request, dict):
+                    raise ValueError('Invalid request')
+            except ValueError as exc:
+                if not write_response({'id':None, 'ok':False, 'error':friendly_error(exc)}, sys.stdout):
+                    break
+                continue
+            if request.get('action') == 'system_sleep':
+                if not await respond(request):
+                    break
+            else:
+                await requests.put(request)
+        await service.dispatch('system_sleep', {'sleeping': True})
+        await requests.put(None)
+
+    reader = asyncio.create_task(receive())
+    try:
+        while (request := await requests.get()) is not None:
+            if not await respond(request):
                 log.info('UI pipe closed; stopping backend normally')
                 # Avoid a second BrokenPipeError during interpreter shutdown.
                 sys.stdout=open(os.devnull,'w')
                 break
     finally:
+        reader.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await reader
         await service.close()
         log.info("Relay backend stopped")
 

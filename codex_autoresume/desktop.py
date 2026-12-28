@@ -231,7 +231,10 @@ class DesktopClient:
     # but does not wake the existing owner. Never advertise that as Goal recovery.
     goal_control = False
 
-    def __init__(self, binary='codex', socket_path=None):
+    def __init__(self, binary='codex', socket_path=None, *, allow_observation=False):
+        self.allow_observation = allow_observation
+        self.orca_targets = {}
+        self.observation_only = False
         from .protocol import AppServer
         self.api = AppServer(binary)
         self.bridge = DesktopBridge(socket_path)
@@ -249,11 +252,21 @@ class DesktopClient:
 
     @property
     def connected(self):
+        if self.observation_only:
+            return bool(self.api.proc and self.api.proc.returncode is None)
         return bool(self.bridge.writer and not self.bridge.writer.is_closing() and self.bridge.task and not self.bridge.task.done())
 
     async def start(self):
         await self.api.start()
-        try: await self.bridge.start()
+        try:
+            if not self.observation_only:
+                await self.bridge.start()
+        except (FileNotFoundError, ConnectionRefusedError):
+            if not self.allow_observation:
+                await self.api.close()
+                raise
+            self.observation_only = True
+            self.goal_control = self.goal_pause_control = False
         except Exception:
             await self.api.close()
             raise
@@ -265,7 +278,18 @@ class DesktopClient:
 
     async def limits(self): return await self.api.limits()
     async def list_threads(self, **kwargs): return await self.api.list_threads(**kwargs)
-    async def read_thread(self, tid): return await self.bridge.read_thread(tid)
+    async def read_thread(self, tid):
+        sid = self.orca_targets.get(tid)
+        if self.observation_only or sid:
+            thread = await self.api.read_thread(tid)
+            if thread.get('id') != tid:
+                raise ProtocolError('Thread identity mismatch')
+            if sid:
+                goal = (await self.api.request('thread/goal/get', {'threadId': tid}))['goal']
+                return dict(thread, orca_session=sid, goal=goal)
+            return dict(thread, observation_only=True)
+        return await self.bridge.read_thread(tid)
+
     async def resume_thread(self, tid): return await self.bridge.resume_thread(tid)
     async def start_turn(self, tid, message): return await self.bridge.start_turn(tid, message)
     async def interrupt_turn(self, tid, turn_id):
@@ -306,6 +330,11 @@ class DesktopClient:
         return result
 
     async def configure_goal_control(self, enabled, request_permission=False):
+        if self.observation_only:
+            self.goal_control_enabled = self.goal_control = self.goal_pause_control = False
+            self.goal_capability = dict(enabled=False, supported=False, ready=False, trusted=False,
+                                        reason='Desktop controls unavailable')
+            return self.goal_capability
         self.goal_control_enabled = bool(enabled)
         try:
             result = await self._invoke_goal_helper({'action': 'probe',

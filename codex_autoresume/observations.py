@@ -36,6 +36,14 @@ def describe(thread, policy, jobs, *, limits=None, monitoring=False, selected=Fa
         result.update(reason_code=code,reason=message)
         if status: result['relay_status']=status
         return result
+    if thread.get('orca_session'):
+        result.update(source='orca', goal_control=False, goal_pause_control=False)
+        if goal:
+            return explain('manual_goal', 'Orca Goal requires manual control', 'manual_goal')
+    if thread.get('observation_only'):
+        result.update(source='app_server', goal_status='unknown')
+        return explain('observation_only', 'Desktop controls unavailable',
+                       'observing' if monitoring and selected else ('paused' if selected else 'unselected'))
     if not selected:
         return explain('not_selected','未加入监控；Relay 不会操作这个会话。','unselected')
     if check.get('error'):
